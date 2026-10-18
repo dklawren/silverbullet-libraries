@@ -20,7 +20,7 @@ website: https://github.com/dklawren/silverbullet-libraries/blob/main/Dashboard.
 description: "Display a dashboard containing panels each with it's own Lua query."
 ---
 name: "Personal setup for SilverBullet"
-uri: github:dklawren/silverbullet-libraries/Personal/Personal.md
+uri: https://github.com/dklawren/silverbullet-libraries/blob/main/Personal/Personal.md
 website: https://github.com/dklawren/silverbullet-libraries/blob/main/Personal/Personal.md
 description: "Styles, slash commands, shortcuts, widgets, and templates from my own space."
 ```
