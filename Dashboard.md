@@ -10,7 +10,7 @@ SilverBullet stacks every `${...}` expression and markdown block vertically, so
 a true multi-column layout has to live inside a **single** widget. `Dashboard.grid`
 builds that one widget; each cell is a `Dashboard.card`. Card bodies may be a
 markdown string (e.g. the output of `template.each(...)`) or a `dom` node (e.g.
-`Github.getPRsDom(...)`). Styling lives in [[Library/Custom/Style]]
+`Github.getPRsDom(...)`). Styling lives in [[Library/Dklawren/Personal/Style]]
 (`.dash-grid` / `.dash-card`).
 
 Usage:
@@ -48,7 +48,7 @@ end
 ### Style
 
 ```space-style
-/* Dashboard grid (see Library/Custom/Dashboard). Responsive: as many columns
+/* Dashboard grid (see Library/Dklawren/Dashboard). Responsive: as many columns
    as fit at >=300px each, collapsing to one on narrow windows. */
 .dash-grid {
   display: grid;
