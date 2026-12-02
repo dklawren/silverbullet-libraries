@@ -46,4 +46,9 @@ name: "Mindwtr for Silverbullet"
 uri: github:dklawren/silverbullet-libraries/Mindwtr.md
 website: https://github.com/dklawren/silverbullet-libraries/blob/main/Mindwtr.md
 description: "Add abillity to query, add, and view tasks in Mindwtr."
+---
+name: "OpenTodo for Silverbullet"
+uri: github:dklawren/silverbullet-libraries/OpenTodo.md
+website: https://github.com/dklawren/silverbullet-libraries/blob/main/OpenTodo.md
+description: "Adds the ability to query, add, complete, and view tasks in OpenTodo."
 ```
