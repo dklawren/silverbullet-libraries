@@ -51,4 +51,9 @@ name: "OpenTodo for Silverbullet"
 uri: github:dklawren/silverbullet-libraries/OpenTodo.md
 website: https://github.com/dklawren/silverbullet-libraries/blob/main/OpenTodo.md
 description: "Adds the ability to query, add, complete, and view tasks in OpenTodo."
-```
+---
+name: "SuperProductivity for Silverbullet"
+uri: github:dklawren/silverbullet-libraries/SuperProductivity.md
+website: https://github.com/dklawren/silverbullet-libraries/blob/main/SuperProductivity.md
+description: "Adds the ability to query, add, complete, and view tasks in SuperProductivity."
+
