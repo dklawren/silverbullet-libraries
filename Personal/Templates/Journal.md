@@ -15,7 +15,10 @@ frontmatter: |
 - 
 
 ## Schedule
-- 
+${Calendar.forDate(date.today())}
+
+## Reminders
+${Calendar.remindersForDate(date.today())}
 
 ## Notes
 -

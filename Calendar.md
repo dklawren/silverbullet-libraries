@@ -1,0 +1,1218 @@
+---
+name: "Library/Dklawren/Calendar"
+tags: meta/library
+---
+
+## Calendar
+
+Shows events from private ICS feeds (Google Calendar "Secret address in iCal format") on journal pages.
+
+- Config: `config.set("calendar", { timezone = "America/New_York", feeds = { { name = "...", url = "..." } } })` in CONFIG.md. Feed URLs are secrets: never write them to a page or log.
+- Cache: [[Calendar/cache]] holds the fetched events (trimmed to roughly -30 to +90 days, recurring series kept whole). Written only by `Calendar: Refresh`.
+- Use: `${Calendar.forDate("2026-12-05")}` returns a markdown list. All-day events come first, then timed events sorted by start.
+- Command `Calendar: Refresh` fetches all feeds and reminders, rewrites both caches, and replaces the `## Schedule` and `## Reminders` sections of the journal page that is open (other pages re-render their live widgets).
+- Reminders: `${Calendar.remindersForDate("2026-12-05")}` lists open VTODOs from a CalDAV collection (e.g. Radicale synced by Tasks.org), with an Overdue group on today's date. Config: `reminders = { url, username, password }` in the `calendar` table.
+- Supported recurrence: DAILY, WEEKLY (BYDAY, WKST), MONTHLY (BYMONTHDAY, BYDAY with ordinals), YEARLY (BYMONTH, BYMONTHDAY, BYDAY with ordinals), INTERVAL, COUNT, UNTIL, EXDATE, RECURRENCE-ID overrides. Other rules are skipped, and a note names them under the list.
+- Time zones: Space Lua has no tz database, so the `Calendar.zones` table below defines offsets and US/EU DST rules. An unknown TZID is shown as if it were in the target zone, with a note.
+- Tests: see the Tests section at the end of this page.
+
+### Example Config
+```lua
+config.set("calendar", {
+  timezone = "America/New_York",
+  feeds = {
+    { name = "Personal", url = "https://calendar.google.com/calendar/ical/.../basic.ics" },
+    { name = "Work", url = "https://calendar.google.com/calendar/ical/.../basic.ics" },
+  },
+})
+```
+
+### Core: dates, time zones, ICS parsing, recurrence
+
+Pure functions only (no space, network or editor access), so they can be tested with sample ICS text.
+
+```space-lua
+-- priority: 10
+Calendar = Calendar or {}
+
+local DAY = 86400
+
+local function fdiv(a, b) return math.floor(a / b) end
+local function mod(a, b) return a - math.floor(a / b) * b end
+
+-- Days since 1970-01-01 (proleptic Gregorian, Howard Hinnant's algorithm)
+function Calendar.daysFromCivil(y, m, d)
+  if m <= 2 then y = y - 1 end
+  local era = fdiv(y, 400)
+  local yoe = y - era * 400
+  local doy = fdiv(153 * mod(m + 9, 12) + 2, 5) + d - 1
+  local doe = yoe * 365 + fdiv(yoe, 4) - fdiv(yoe, 100) + doy
+  return era * 146097 + doe - 719468
+end
+
+function Calendar.civilFromDays(z)
+  z = z + 719468
+  local era = fdiv(z, 146097)
+  local doe = z - era * 146097
+  local yoe = fdiv(doe - fdiv(doe, 1460) + fdiv(doe, 36524) - fdiv(doe, 146096), 365)
+  local doy = doe - (365 * yoe + fdiv(yoe, 4) - fdiv(yoe, 100))
+  local mp = fdiv(5 * doy + 2, 153)
+  local d = doy - fdiv(153 * mp + 2, 5) + 1
+  local m = mp < 10 and mp + 3 or mp - 9
+  local y = yoe + era * 400
+  if m <= 2 then y = y + 1 end
+  return y, m, d
+end
+
+-- "2026-12-05" -> day number
+function Calendar.dayFromDate(dateStr)
+  local y, m, d = dateStr:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not y then error("Calendar: expected a YYYY-MM-DD date, got " .. tostring(dateStr)) end
+  return Calendar.daysFromCivil(tonumber(y), tonumber(m), tonumber(d))
+end
+
+-- 0 = Monday ... 6 = Sunday (1970-01-01 was a Thursday)
+local function weekday(day) return mod(day + 3, 7) end
+
+local function daysInMonth(y, m)
+  if m == 12 then return 31 end
+  return Calendar.daysFromCivil(y, m + 1, 1) - Calendar.daysFromCivil(y, m, 1)
+end
+
+-- Day number of the n-th weekday wd in a month (n < 0 counts from the end); nil if absent
+local function nthWeekday(y, m, wd, n)
+  local first = Calendar.daysFromCivil(y, m, 1)
+  local dim = daysInMonth(y, m)
+  local d
+  if n > 0 then
+    d = first + mod(wd - weekday(first), 7) + (n - 1) * 7
+  else
+    local last = first + dim - 1
+    d = last - mod(weekday(last) - wd, 7) + (n + 1) * 7
+  end
+  if d < first or d >= first + dim then return nil end
+  return d
+end
+
+-- ---------- Time zones ----------
+-- offset: standard UTC offset in hours. dst: "us" (2nd Sun Mar - 1st Sun Nov, 02:00 local)
+-- or "eu" (last Sun Mar - last Sun Oct, 01:00 UTC).
+local US_EAST = { offset = -5, dst = "us" }
+local US_CENTRAL = { offset = -6, dst = "us" }
+local US_MOUNTAIN = { offset = -7, dst = "us" }
+local US_PACIFIC = { offset = -8, dst = "us" }
+local UK = { offset = 0, dst = "eu" }
+local CET = { offset = 1, dst = "eu" }
+local UTC = { offset = 0 }
+
+Calendar.zones = {
+  ["UTC"] = UTC, ["Etc/UTC"] = UTC, ["GMT"] = UTC, ["Etc/GMT"] = UTC,
+  ["America/New_York"] = US_EAST, ["America/Toronto"] = US_EAST, ["America/Detroit"] = US_EAST,
+  ["US/Eastern"] = US_EAST, ["Eastern Standard Time"] = US_EAST,
+  ["America/Chicago"] = US_CENTRAL, ["US/Central"] = US_CENTRAL, ["Central Standard Time"] = US_CENTRAL,
+  ["America/Denver"] = US_MOUNTAIN, ["US/Mountain"] = US_MOUNTAIN, ["Mountain Standard Time"] = US_MOUNTAIN,
+  ["America/Phoenix"] = { offset = -7 },
+  ["America/Los_Angeles"] = US_PACIFIC, ["America/Vancouver"] = US_PACIFIC,
+  ["US/Pacific"] = US_PACIFIC, ["Pacific Standard Time"] = US_PACIFIC,
+  ["Europe/London"] = UK, ["Europe/Dublin"] = UK, ["GMT Standard Time"] = UK,
+  ["Europe/Berlin"] = CET, ["Europe/Paris"] = CET, ["Europe/Amsterdam"] = CET,
+  ["Europe/Brussels"] = CET, ["Europe/Madrid"] = CET, ["Europe/Rome"] = CET,
+  ["Europe/Vienna"] = CET, ["Europe/Zurich"] = CET, ["Europe/Stockholm"] = CET,
+  ["Europe/Oslo"] = CET, ["Europe/Copenhagen"] = CET, ["Europe/Prague"] = CET,
+  ["Europe/Warsaw"] = CET, ["W. Europe Standard Time"] = CET,
+  ["Asia/Kolkata"] = { offset = 5.5 }, ["Asia/Tokyo"] = { offset = 9 },
+}
+
+-- UTC offset in seconds of a zone at a UTC instant
+function Calendar.offsetAt(zone, utc)
+  local std = math.floor(zone.offset * 3600)
+  if not zone.dst then return std end
+  local y = Calendar.civilFromDays(fdiv(utc + std, DAY))
+  local startUtc, endUtc
+  if zone.dst == "us" then
+    startUtc = nthWeekday(y, 3, 6, 2) * DAY + 2 * 3600 - std
+    endUtc = nthWeekday(y, 11, 6, 1) * DAY + 2 * 3600 - (std + 3600)
+  else
+    startUtc = nthWeekday(y, 3, 6, -1) * DAY + 3600
+    endUtc = nthWeekday(y, 10, 6, -1) * DAY + 3600
+  end
+  if utc >= startUtc and utc < endUtc then return std + 3600 end
+  return std
+end
+
+-- Wall-clock seconds (day * 86400 + seconds of day) in a zone -> UTC seconds
+function Calendar.wallToUtc(zone, wall)
+  local off = Calendar.offsetAt(zone, wall - math.floor(zone.offset * 3600))
+  local utc = wall - off
+  local off2 = Calendar.offsetAt(zone, utc)
+  if off2 ~= off then utc = wall - off2 end
+  return utc
+end
+
+function Calendar.utcToWall(zone, utc)
+  return utc + Calendar.offsetAt(zone, utc)
+end
+
+function Calendar.formatWall(wall, withDate)
+  local secs = mod(wall, DAY)
+  local hm = string.format("%02d:%02d", fdiv(secs, 3600), fdiv(mod(secs, 3600), 60))
+  if not withDate then return hm end
+  local y, m, d = Calendar.civilFromDays(fdiv(wall, DAY))
+  return string.format("%04d-%02d-%02d ", y, m, d) .. hm
+end
+
+-- ---------- ICS parsing ----------
+local function unescapeText(v)
+  v = v:gsub("\\[nN]", " ")
+  v = v:gsub("\\([,;\\])", "%1")
+  return v
+end
+
+-- "NAME;P1=a;P2=\"b\":value" -> name, params, value
+local function parseLine(line)
+  local colon = line:find(":", 1, true)
+  if not colon then return nil end
+  local quote = line:find('"', 1, true)
+  if quote and quote < colon then
+    local inQuote = false
+    colon = nil
+    for i = 1, #line do
+      local c = line:sub(i, i)
+      if c == '"' then
+        inQuote = not inQuote
+      elseif c == ":" and not inQuote then
+        colon = i
+        break
+      end
+    end
+    if not colon then return nil end
+  end
+  local head = line:sub(1, colon - 1)
+  local params = {}
+  local name
+  for part in head:gmatch("[^;]+") do
+    if not name then
+      name = part:upper()
+    else
+      local k, v = part:match("^([^=]+)=(.*)$")
+      if k then params[k:upper()] = v:gsub('"', "") end
+    end
+  end
+  return name, params, line:sub(colon + 1)
+end
+
+-- "20261205" / "20261205T090000" / "20261205T140000Z" -> date-time table
+function Calendar.parseDateTime(value, params)
+  local y, m, d = value:match("^(%d%d%d%d)(%d%d)(%d%d)")
+  if not y then return nil end
+  local dt = { day = Calendar.daysFromCivil(tonumber(y), tonumber(m), tonumber(d)), secs = 0 }
+  local hh, mi, ss, z = value:match("T(%d%d)(%d%d)(%d%d)(Z?)")
+  if not hh then
+    dt.allDay = true
+    return dt
+  end
+  dt.secs = tonumber(hh) * 3600 + tonumber(mi) * 60 + tonumber(ss)
+  if z == "Z" then
+    dt.utc = true
+  else
+    dt.tzid = params and params.TZID
+  end
+  return dt
+end
+
+-- "P1D", "PT1H30M", "-PT15M" -> seconds
+local function parseDuration(v)
+  local sign = v:sub(1, 1) == "-" and -1 or 1
+  local datePart = v:match("P([^T]*)") or ""
+  local timePart = v:match("T(.*)$") or ""
+  local function n(s, unit) return tonumber(s:match("(%d+)" .. unit) or 0) end
+  return sign * (n(datePart, "W") * 7 * DAY + n(datePart, "D") * DAY
+    + n(timePart, "H") * 3600 + n(timePart, "M") * 60 + n(timePart, "S"))
+end
+
+-- Properties the parser reads, per component. With keepRaw only these lines are kept, so the
+-- event cache never stores descriptions, attendees or conference details.
+local KEEP_COMMON = {
+  SUMMARY = true, LOCATION = true, UID = true, STATUS = true, RRULE = true, DTSTART = true,
+  ["RECURRENCE-ID"] = true, EXDATE = true,
+}
+local KEEP = {
+  VEVENT = { DTEND = true, DURATION = true },
+  VTODO = { DUE = true, COMPLETED = true, PRIORITY = true, DESCRIPTION = true },
+}
+
+-- Parses every `kind` component ("VEVENT" or "VTODO") into a table.
+-- With keepRaw, each item also carries its unfolded source lines in `raw`.
+local function parseComponents(icsText, kind, keepRaw)
+  local text = icsText:gsub("\r\n", "\n"):gsub("\r", "\n"):gsub("\n[ \t]", "")
+  local beginLine, endLine, keep = "BEGIN:" .. kind, "END:" .. kind, KEEP[kind]
+  local items = {}
+  local cur, nested, raw
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    if line == beginLine then
+      cur, nested, raw = { exdates = {} }, 0, { line }
+    elseif cur then
+      if line == endLine then
+        if keepRaw then
+          raw[#raw + 1] = line
+          cur.raw = table.concat(raw, "\n")
+        end
+        items[#items + 1] = cur
+        cur = nil
+      elseif line:sub(1, 6) == "BEGIN:" then
+        nested = nested + 1
+      elseif line:sub(1, 4) == "END:" then
+        nested = nested - 1
+      elseif nested == 0 then
+        local name, params, value = parseLine(line)
+        if keepRaw and (KEEP_COMMON[name] or keep[name]) then raw[#raw + 1] = line end
+        if name == "SUMMARY" then cur.summary = unescapeText(value)
+        elseif name == "LOCATION" then cur.location = unescapeText(value)
+        elseif name == "DESCRIPTION" then cur.description = unescapeText(value)
+        elseif name == "UID" then cur.uid = value
+        elseif name == "STATUS" then cur.status = value:upper()
+        elseif name == "PRIORITY" then cur.priority = tonumber(value)
+        elseif name == "RRULE" then cur.rrule = value
+        elseif name == "DTSTART" then cur.start = Calendar.parseDateTime(value, params)
+        elseif name == "DTEND" then cur.finish = Calendar.parseDateTime(value, params)
+        elseif name == "DUE" then cur.due = Calendar.parseDateTime(value, params)
+        elseif name == "COMPLETED" then cur.completed = Calendar.parseDateTime(value, params)
+        elseif name == "DURATION" then cur.duration = parseDuration(value)
+        elseif name == "RECURRENCE-ID" then cur.recurrenceId = Calendar.parseDateTime(value, params)
+        elseif name == "EXDATE" then
+          for v in value:gmatch("[^,]+") do
+            local dt = Calendar.parseDateTime(v, params)
+            if dt then cur.exdates[#cur.exdates + 1] = dt end
+          end
+        end
+      end
+    end
+  end
+  return items
+end
+
+function Calendar.parseEvents(icsText, keepRaw) return parseComponents(icsText, "VEVENT", keepRaw) end
+function Calendar.parseTodos(icsText, keepRaw) return parseComponents(icsText, "VTODO", keepRaw) end
+
+-- A to-do is open unless it is completed or cancelled
+function Calendar.isOpenTodo(todo)
+  return not todo.completed and todo.status ~= "COMPLETED" and todo.status ~= "CANCELLED"
+end
+
+-- ---------- Recurrence expansion ----------
+local WEEKDAYS = { MO = 0, TU = 1, WE = 2, TH = 3, FR = 4, SA = 5, SU = 6 }
+
+local function parseRRule(s)
+  local r = {}
+  for k, v in s:gmatch("([^=;]+)=([^;]*)") do r[k:upper()] = v end
+  local rule = {
+    freq = r.FREQ,
+    interval = tonumber(r.INTERVAL or "1") or 1,
+    count = r.COUNT and tonumber(r.COUNT),
+    untilDt = r.UNTIL and Calendar.parseDateTime(r.UNTIL, {}),
+    wkst = WEEKDAYS[r.WKST or "MO"] or 0,
+    unsupported = r.BYSETPOS or r.BYWEEKNO or r.BYYEARDAY or r.BYHOUR or r.BYMINUTE or r.BYSECOND,
+  }
+  if r.BYDAY then
+    rule.byday = {}
+    for item in r.BYDAY:gmatch("[^,]+") do
+      local n, wd = item:match("^([+-]?%d*)(%a%a)$")
+      if not wd or not WEEKDAYS[wd] then rule.unsupported = true break end
+      rule.byday[#rule.byday + 1] = { n = tonumber(n), wd = WEEKDAYS[wd] }
+    end
+  end
+  if r.BYMONTHDAY then
+    rule.bymonthday = {}
+    for item in r.BYMONTHDAY:gmatch("[^,]+") do rule.bymonthday[#rule.bymonthday + 1] = tonumber(item) end
+  end
+  if r.BYMONTH then
+    rule.bymonth = {}
+    for item in r.BYMONTH:gmatch("[^,]+") do rule.bymonth[#rule.bymonth + 1] = tonumber(item) end
+    table.sort(rule.bymonth)
+  end
+  local f = rule.freq
+  if not (f == "DAILY" or f == "WEEKLY" or f == "MONTHLY" or f == "YEARLY") then rule.unsupported = true end
+  if rule.bymonth and f ~= "YEARLY" then rule.unsupported = true end
+  if rule.bymonthday and rule.byday then rule.unsupported = true end
+  if f == "WEEKLY" and rule.byday then
+    for _, b in ipairs(rule.byday) do if b.n then rule.unsupported = true end end
+  end
+  return rule
+end
+
+-- Candidate days in a month for MONTHLY/YEARLY rules, sorted
+local function monthCandidates(y, m, rule, startDom)
+  local first = Calendar.daysFromCivil(y, m, 1)
+  local dim = daysInMonth(y, m)
+  local out = {}
+  if rule.bymonthday then
+    for _, md in ipairs(rule.bymonthday) do
+      if md < 0 then md = dim + md + 1 end
+      if md >= 1 and md <= dim then out[#out + 1] = first + md - 1 end
+    end
+  elseif rule.byday then
+    for _, b in ipairs(rule.byday) do
+      if b.n then
+        local d = nthWeekday(y, m, b.wd, b.n)
+        if d then out[#out + 1] = d end
+      else
+        local d = first + mod(b.wd - weekday(first), 7)
+        while d < first + dim do
+          out[#out + 1] = d
+          d = d + 7
+        end
+      end
+    end
+  elseif startDom <= dim then
+    out[#out + 1] = first + startDom - 1
+  end
+  table.sort(out)
+  return out
+end
+
+-- Calls visit(day) for each occurrence day (in the event's own wall-clock days), in order,
+-- until visit returns false. fromDay lets uncounted rules skip ahead to the period holding it.
+local function eachOccurrenceDay(rule, startDay, fromDay, visit)
+  local interval = math.max(1, rule.interval)
+  local canSkip = not rule.count
+  local maxPeriods = 100000
+
+  if rule.freq == "DAILY" then
+    local k = canSkip and math.max(0, fdiv(fromDay - startDay, interval)) or 0
+    local allowed
+    if rule.byday then
+      allowed = {}
+      for _, b in ipairs(rule.byday) do allowed[b.wd] = true end
+    end
+    for _ = 1, maxPeriods do
+      local d = startDay + k * interval
+      if not allowed or allowed[weekday(d)] then
+        if not visit(d) then return end
+      elseif d > fromDay + 400 then
+        return
+      end
+      k = k + 1
+    end
+
+  elseif rule.freq == "WEEKLY" then
+    local offsets = {}
+    for _, b in ipairs(rule.byday or { { wd = weekday(startDay) } }) do
+      offsets[#offsets + 1] = mod(b.wd - rule.wkst, 7)
+    end
+    table.sort(offsets)
+    local week0 = startDay - mod(weekday(startDay) - rule.wkst, 7)
+    local step = 7 * interval
+    local k = canSkip and math.max(0, fdiv(fromDay - week0, step)) or 0
+    for _ = 1, maxPeriods do
+      local ws = week0 + k * step
+      for _, off in ipairs(offsets) do
+        local d = ws + off
+        if d >= startDay and not visit(d) then return end
+      end
+      k = k + 1
+    end
+
+  else -- MONTHLY / YEARLY
+    local sy, sm, sd = Calendar.civilFromDays(startDay)
+    local fy, fm = Calendar.civilFromDays(fromDay)
+    local k = 0
+    if canSkip then
+      if rule.freq == "MONTHLY" then
+        k = math.max(0, fdiv((fy * 12 + fm) - (sy * 12 + sm), interval))
+      else
+        k = math.max(0, fdiv(fy - sy, interval))
+      end
+    end
+    for _ = 1, maxPeriods do
+      local months = {}
+      if rule.freq == "MONTHLY" then
+        local total = sy * 12 + (sm - 1) + k * interval
+        months[1] = { fdiv(total, 12), mod(total, 12) + 1 }
+      else
+        local y = sy + k * interval
+        for _, m in ipairs(rule.bymonth or { sm }) do months[#months + 1] = { y, m } end
+      end
+      for _, ym in ipairs(months) do
+        local y, m = ym[1], ym[2]
+        local candidates = monthCandidates(y, m, rule, sd)
+        if #candidates == 0 and Calendar.daysFromCivil(y, m, 1) > fromDay + 400 then return end
+        for _, d in ipairs(candidates) do
+          if d >= startDay and not visit(d) then return end
+        end
+      end
+      k = k + 1
+    end
+  end
+end
+
+-- ---------- Selecting events for a day ----------
+-- Unknown TZIDs fall back to the target zone; addIfOnDay notes them when such an event is shown
+local function resolveZone(ctx, tzid)
+  return (tzid and Calendar.zones[tzid]) or ctx.zone
+end
+
+-- Absolute start of a date-time: UTC seconds for timed values, day number for all-day values
+local function toUtc(ctx, dt)
+  local wall = dt.day * DAY + dt.secs
+  if dt.utc then return wall end
+  return Calendar.wallToUtc(resolveZone(ctx, dt.tzid), wall)
+end
+
+local function instanceKey(ctx, dt)
+  if dt.allDay then return "D" .. dt.day end
+  return "T" .. toUtc(ctx, dt)
+end
+
+-- Adds an event instance to the output, noting an unknown TZID only when its event is shown
+local function emit(ctx, occ, item)
+  ctx.out[#ctx.out + 1] = item
+  if occ.tzid and not Calendar.zones[occ.tzid] then ctx.unknownZones[occ.tzid] = true end
+end
+
+local function addIfOnDay(ctx, ev, occ)
+  if occ.allDay then
+    local days = math.max(1, ev.durDays)
+    if occ.day <= ctx.targetDay and ctx.targetDay < occ.day + days then
+      emit(ctx, occ, { allDay = true, summary = ev.summary, location = ev.location, feed = ev.feed })
+    end
+    return
+  end
+  local s = toUtc(ctx, occ)
+  local e = s + math.max(ev.durSec, 1)
+  if s < ctx.dayEnd and e > ctx.dayStart then
+    emit(ctx, occ, {
+      startUtc = s, endUtc = s + ev.durSec,
+      summary = ev.summary, location = ev.location, feed = ev.feed,
+    })
+  end
+end
+
+local function prepare(ctx, ev)
+  ev.durDays, ev.durSec = 1, 0
+  if ev.finish and ev.start.allDay then
+    ev.durDays = ev.finish.day - ev.start.day
+  elseif ev.finish then
+    ev.durSec = toUtc(ctx, ev.finish) - toUtc(ctx, ev.start)
+  elseif ev.duration then
+    ev.durSec = ev.duration
+    ev.durDays = math.max(1, fdiv(ev.duration, DAY))
+  end
+end
+
+local function expandSeries(ctx, ev, skipKeys)
+  local rule = parseRRule(ev.rrule)
+  if rule.unsupported then
+    local untilDay = rule.untilDt and rule.untilDt.day
+    local active = ev.start.day <= ctx.targetDay and (not untilDay or untilDay >= ctx.targetDay)
+    if not active then return end
+    ctx.unsupported[#ctx.unsupported + 1] = (ev.summary or "(no title)") .. " [" .. ev.rrule .. "]"
+    return
+  end
+  local start = ev.start
+  local exdates = {}
+  for _, dt in ipairs(ev.exdates) do exdates[instanceKey(ctx, dt)] = true end
+
+  local untilDay, untilUtc
+  if rule.untilDt then
+    if start.allDay or rule.untilDt.allDay then
+      untilDay = rule.untilDt.day
+    else
+      untilUtc = toUtc(ctx, rule.untilDt)
+    end
+  end
+
+  local spanDays = start.allDay and ev.durDays or (fdiv(ev.durSec, DAY) + 1)
+  local fromDay = ctx.targetDay - spanDays - 2
+  local count = 0
+  eachOccurrenceDay(rule, start.day, fromDay, function(d)
+    if d > ctx.targetDay + 1 then return false end
+    local occ = { day = d, secs = start.secs, allDay = start.allDay, utc = start.utc, tzid = start.tzid }
+    if untilDay and d > untilDay then return false end
+    if untilUtc and toUtc(ctx, occ) > untilUtc then return false end
+    count = count + 1
+    if rule.count and count > rule.count then return false end
+    local key = instanceKey(ctx, occ)
+    if not exdates[key] and not skipKeys[key] then addIfOnDay(ctx, ev, occ) end
+    return true
+  end)
+end
+
+-- events: parsed events (each may carry `feed`). Returns { events = sorted list, notes = list of strings }
+function Calendar.eventsForDay(events, dateStr, tzName)
+  local zone = Calendar.zones[tzName]
+  if not zone then error("Calendar: time zone not supported: " .. tostring(tzName)) end
+  local targetDay = Calendar.dayFromDate(dateStr)
+  local ctx = {
+    zone = zone, targetDay = targetDay,
+    dayStart = Calendar.wallToUtc(zone, targetDay * DAY),
+    dayEnd = Calendar.wallToUtc(zone, (targetDay + 1) * DAY),
+    out = {}, unknownZones = {}, unsupported = {},
+  }
+
+  local overridden = {}
+  for _, ev in ipairs(events) do
+    if ev.recurrenceId and ev.uid then
+      overridden[ev.uid] = overridden[ev.uid] or {}
+      overridden[ev.uid][instanceKey(ctx, ev.recurrenceId)] = true
+    end
+  end
+
+  for _, ev in ipairs(events) do
+    if ev.start and ev.status ~= "CANCELLED" then
+      prepare(ctx, ev)
+      if ev.rrule and not ev.recurrenceId then
+        expandSeries(ctx, ev, overridden[ev.uid or ""] or {})
+      else
+        addIfOnDay(ctx, ev, ev.start)
+      end
+    end
+  end
+
+  table.sort(ctx.out, function(a, b)
+    if a.allDay ~= b.allDay then return a.allDay == true end
+    if not a.allDay and a.startUtc ~= b.startUtc then return a.startUtc < b.startUtc end
+    return (a.summary or "") < (b.summary or "")
+  end)
+
+  local notes = {}
+  for tzid in pairs(ctx.unknownZones) do
+    notes[#notes + 1] = "Unknown time zone " .. tzid .. ", shown as " .. tzName .. " time"
+  end
+  for _, s in ipairs(ctx.unsupported) do
+    notes[#notes + 1] = "Recurrence not supported, skipped: " .. s
+  end
+  table.sort(notes)
+  return { events = ctx.out, notes = notes }
+end
+
+-- ---------- Reminders (VTODO) ----------
+-- Tasks.org keeps one current instance per to-do: DUE (DTSTART when there is no DUE), rewritten
+-- when the user completes a repeat. So DUE before the target day means overdue (shown once),
+-- and RRULE is expanded forward from DUE only.
+-- Returns { overdue = list, reminders = list (timed by time, then all-day), notes = list }.
+-- overdueAsOf: "YYYY-MM-DD" of today; overdue is only computed when dateStr is that day.
+function Calendar.remindersForDay(todos, dateStr, tzName, overdueAsOf)
+  local zone = Calendar.zones[tzName]
+  if not zone then error("Calendar: time zone not supported: " .. tostring(tzName)) end
+  local targetDay = Calendar.dayFromDate(dateStr)
+  local ctx = { zone = zone, unknownZones = {} }
+  local overdue, current = {}, {}
+  for _, t in ipairs(todos) do
+    local anchor = t.due or t.start
+    if anchor and Calendar.isOpenTodo(t) then
+      local localDay = anchor.allDay and anchor.day
+        or math.floor(Calendar.utcToWall(zone, toUtc(ctx, anchor)) / DAY)
+      if overdueAsOf == dateStr and localDay < targetDay then
+        local startUtc = not anchor.allDay and toUtc(ctx, anchor) or nil
+        overdue[#overdue + 1] = {
+          allDay = anchor.allDay, day = localDay, startUtc = startUtc,
+          -- local wall-clock seconds, for sorting; all-day items sort first on their day
+          wall = startUtc and Calendar.utcToWall(zone, startUtc) or localDay * DAY - 1,
+          summary = t.summary, priority = t.priority,
+        }
+      else
+        current[#current + 1] = {
+          uid = t.uid, summary = t.summary, location = t.location, rrule = t.rrule,
+          exdates = t.exdates, recurrenceId = t.recurrenceId, status = t.status, start = anchor,
+        }
+      end
+    end
+  end
+
+  local result = Calendar.eventsForDay(current, dateStr, tzName)
+  table.sort(result.events, function(a, b)
+    if a.allDay ~= b.allDay then return b.allDay == true end
+    if not a.allDay and a.startUtc ~= b.startUtc then return a.startUtc < b.startUtc end
+    return (a.summary or "") < (b.summary or "")
+  end)
+  table.sort(overdue, function(a, b)
+    if a.wall ~= b.wall then return a.wall < b.wall end
+    return (a.summary or "") < (b.summary or "")
+  end)
+  return { overdue = overdue, reminders = result.events, notes = result.notes }
+end
+
+-- ---------- Markdown ----------
+-- Escape characters SilverBullet would read as tags, links, mentions or emphasis
+local function escapeMd(s)
+  return (s:gsub("([\\#%[%]@*_`<>])", "\\%1"))
+end
+
+-- result: from eventsForDay. showFeed: prefix each line with its feed name
+function Calendar.formatEvents(result, tzName, showFeed)
+  local zone = Calendar.zones[tzName]
+  local lines = {}
+  for _, e in ipairs(result.events) do
+    local when
+    if e.allDay then
+      when = "All day"
+    else
+      when = Calendar.formatWall(Calendar.utcToWall(zone, e.startUtc))
+      if e.endUtc > e.startUtc then
+        when = when .. "-" .. Calendar.formatWall(Calendar.utcToWall(zone, e.endUtc))
+      end
+    end
+    local line = "- " .. when .. " "
+    if showFeed and e.feed then line = line .. escapeMd(e.feed) .. ": " end
+    line = line .. escapeMd(e.summary or "(no title)")
+    if e.location and e.location ~= "" then line = line .. " (" .. escapeMd(e.location) .. ")" end
+    lines[#lines + 1] = line
+  end
+  if #lines == 0 then lines[1] = "- No events" end
+  for _, n in ipairs(result.notes) do lines[#lines + 1] = "- _Note: " .. escapeMd(n) .. "_" end
+  return table.concat(lines, "\n")
+end
+
+-- result: from remindersForDay. Overdue group first, then timed reminders by time, then all-day.
+function Calendar.formatReminders(result, tzName)
+  local zone = Calendar.zones[tzName]
+  local lines = {}
+  if #result.overdue > 0 then
+    lines[#lines + 1] = "- **Overdue**"
+    for _, o in ipairs(result.overdue) do
+      local when = o.allDay and Calendar.formatWall(o.day * 86400, true):sub(1, 10)
+        or Calendar.formatWall(Calendar.utcToWall(zone, o.startUtc), true)
+      lines[#lines + 1] = "  - " .. when .. " " .. escapeMd(o.summary or "(no title)")
+    end
+  end
+  for _, r in ipairs(result.reminders) do
+    local when = r.allDay and "All day" or Calendar.formatWall(Calendar.utcToWall(zone, r.startUtc))
+    lines[#lines + 1] = "- " .. when .. " " .. escapeMd(r.summary or "(no title)")
+  end
+  if #lines == 0 then lines[1] = "- No reminders" end
+  for _, n in ipairs(result.notes) do lines[#lines + 1] = "- _Note: " .. escapeMd(n) .. "_" end
+  return table.concat(lines, "\n")
+end
+
+-- ---------- Cache trimming ----------
+-- Keeps events that can matter within [today - before, today + after] days.
+function Calendar.trimEvents(events, todayDay, before, after)
+  local lo, hi = todayDay - before, todayDay + after
+  local kept = {}
+  for _, ev in ipairs(events) do
+    local keep = false
+    if ev.start then
+      if ev.rrule and not ev.recurrenceId then
+        local untilDt = ev.rrule:match("UNTIL=([^;]+)")
+        local u = untilDt and Calendar.parseDateTime(untilDt, {})
+        keep = ev.start.day <= hi and (not u or u.day >= lo - 1)
+      else
+        local endDay = ev.finish and ev.finish.day or ev.start.day
+        local recDay = ev.recurrenceId and ev.recurrenceId.day or ev.start.day
+        keep = (ev.start.day <= hi + 1 and endDay >= lo - 1) or (recDay >= lo - 1 and recDay <= hi + 1)
+      end
+    end
+    if keep then kept[#kept + 1] = ev end
+  end
+  return kept
+end
+```
+
+### Feeds, cache page, command
+
+```space-lua
+Calendar = Calendar or {}
+
+Calendar.CACHE_PAGE = "Calendar/cache"
+Calendar.REMINDERS_CACHE_PAGE = "Calendar/reminders-cache"
+Calendar.SCHEDULE_HEADING = "## Schedule"
+Calendar.REMINDERS_HEADING = "## Reminders"
+Calendar.KEEP_DAYS_BEFORE = 30
+Calendar.KEEP_DAYS_AFTER = 90
+
+function Calendar.config()
+  local cfg = config.get("calendar") or {}
+  return {
+    timezone = cfg.timezone or "America/New_York",
+    feeds = cfg.feeds or {},
+    reminders = cfg.reminders, -- { url, username, password } or nil
+  }
+end
+
+local function nowWall(tzName)
+  return Calendar.utcToWall(Calendar.zones[tzName], os.time())
+end
+
+-- Today's date ("YYYY-MM-DD") in the configured time zone
+function Calendar.today()
+  return Calendar.formatWall(nowWall(Calendar.config().timezone), true):sub(1, 10)
+end
+
+function Calendar.basicAuth(username, password)
+  return "Basic " .. encoding.base64Encode(username .. ":" .. password)
+end
+
+-- Returns the ICS text, or nil and a reason. The reason never contains the URL or credentials.
+function Calendar.fetchFeed(url, headers)
+  local ok, resp = pcall(net.proxyFetch, url, { method = "GET", headers = headers or {} })
+  if not ok or not resp then return nil, "network error" end
+  if not resp.ok then return nil, "HTTP " .. tostring(resp.status) end
+  if type(resp.body) ~= "string" or not resp.body:find("BEGIN:VCALENDAR", 1, true) then
+    return nil, "response is not an ICS feed"
+  end
+  return resp.body
+end
+
+-- Cache page format, one block per source:
+--   ## Feed: <name>
+--   Status: <ok | unavailable (reason)>
+--   Fetched: <YYYY-MM-DD HH:MM of last successful fetch, or never>
+--   ```ics
+--   BEGIN:VEVENT ... END:VEVENT
+--   ```
+function Calendar.parseCache(text)
+  local cache = { refreshed = text:match("\nLast refreshed: ([^\n]*)"), feeds = {}, order = {} }
+  for name, status, fetched, ics in text:gmatch("## Feed: ([^\n]*)\nStatus: ([^\n]*)\nFetched: ([^\n]*)\n```ics\n(.-)```") do
+    cache.feeds[name] = { status = status, fetched = fetched, ics = ics }
+    cache.order[#cache.order + 1] = name
+  end
+  return cache
+end
+
+function Calendar.readCache(page)
+  page = page or Calendar.CACHE_PAGE
+  if not space.pageExists(page) then return nil end
+  return Calendar.parseCache(space.readPage(page))
+end
+
+local function writeCache(page, title, refreshed, entries)
+  local parts = {
+    "# " .. title,
+    "Written by `Calendar: Refresh` ([[Library/Dklawren/Calendar]]). Do not edit by hand.",
+    "",
+    "Last refreshed: " .. refreshed,
+    "",
+  }
+  for _, e in ipairs(entries) do
+    local ics = e.ics
+    if ics ~= "" and ics:sub(-1) ~= "\n" then ics = ics .. "\n" end
+    parts[#parts + 1] = "## Feed: " .. e.name
+    parts[#parts + 1] = "Status: " .. e.status
+    parts[#parts + 1] = "Fetched: " .. e.fetched
+    parts[#parts + 1] = "```ics\n" .. ics .. "```"
+    parts[#parts + 1] = ""
+  end
+  space.writePage(page, table.concat(parts, "\n"))
+end
+
+-- Fetches one source. toCache(body) returns the text to cache and a count label.
+-- On failure the previous cached entry is kept. Returns the cache entry and a summary.
+local function fetchEntry(name, url, headers, previous, now, toCache)
+  local body, err = Calendar.fetchFeed(url, headers)
+  if body then
+    local ics, label = toCache((body:gsub("\r\n", "\n")))
+    return { name = name, status = "ok", fetched = now, ics = ics }, name .. " " .. label
+  end
+  local prev = previous and previous.feeds[name]
+  local status = "unavailable (" .. err .. ")"
+  return {
+    name = name, status = status,
+    fetched = prev and prev.fetched or "never", ics = prev and prev.ics or "",
+  }, name .. " " .. status
+end
+
+-- Fetches the calendar feeds into Calendar.CACHE_PAGE, trimmed to the keep window.
+function Calendar.refreshEvents(cfg, now, todayDay)
+  if #cfg.feeds == 0 then return "no feeds configured (calendar.feeds in CONFIG)" end
+  local previous = Calendar.readCache(Calendar.CACHE_PAGE)
+  local entries, summary = {}, {}
+  for _, feed in ipairs(cfg.feeds) do
+    local entry, line = fetchEntry(feed.name or "Calendar", feed.url, nil, previous, now, function(body)
+      local events = Calendar.trimEvents(Calendar.parseEvents(body, true), todayDay,
+        Calendar.KEEP_DAYS_BEFORE, Calendar.KEEP_DAYS_AFTER)
+      local raws = {}
+      for _, ev in ipairs(events) do raws[#raws + 1] = ev.raw end
+      return table.concat(raws, "\n"), #events .. " events"
+    end)
+    entries[#entries + 1], summary[#summary + 1] = entry, line
+  end
+  writeCache(Calendar.CACHE_PAGE, "Calendar cache", now .. " " .. cfg.timezone, entries)
+  return table.concat(summary, ", ")
+end
+
+-- Fetches the reminders collection (one ICS file, Basic auth) into Calendar.REMINDERS_CACHE_PAGE.
+function Calendar.refreshReminders(cfg, now)
+  local r = cfg.reminders
+  if not r or not r.url then return nil end
+  local headers = { Authorization = Calendar.basicAuth(r.username or "", r.password or "") }
+  local previous = Calendar.readCache(Calendar.REMINDERS_CACHE_PAGE)
+  local entry, line = fetchEntry("Reminders", r.url, headers, previous, now, function(body)
+    local raws = {}
+    for _, t in ipairs(Calendar.parseTodos(body, true)) do
+      if Calendar.isOpenTodo(t) then raws[#raws + 1] = t.raw end
+    end
+    return table.concat(raws, "\n"), #raws .. " open"
+  end)
+  writeCache(Calendar.REMINDERS_CACHE_PAGE, "Reminders cache", now .. " " .. cfg.timezone, { entry })
+  return line
+end
+
+-- Refreshes every configured source. Returns a one-line summary.
+function Calendar.refresh()
+  local cfg = Calendar.config()
+  local wall = nowWall(cfg.timezone)
+  local now = Calendar.formatWall(wall, true)
+  local summary = { Calendar.refreshEvents(cfg, now, math.floor(wall / 86400)) }
+  summary[#summary + 1] = Calendar.refreshReminders(cfg, now)
+  return "Calendar: " .. table.concat(summary, ", ")
+end
+
+-- Markdown list of events for a date ("YYYY-MM-DD"), read from the cache page only.
+function Calendar.forDate(dateStr)
+  local cfg = Calendar.config()
+  local cache = Calendar.readCache()
+  if not cache or #cache.order == 0 then
+    return "- No calendar data yet. Run the command **Calendar: Refresh**."
+  end
+  local events = {}
+  for _, name in ipairs(cache.order) do
+    for _, ev in ipairs(Calendar.parseEvents(cache.feeds[name].ics)) do
+      ev.feed = name
+      events[#events + 1] = ev
+    end
+  end
+  local result = Calendar.eventsForDay(events, dateStr, cfg.timezone)
+  local out = Calendar.formatEvents(result, cfg.timezone, #cache.order > 1)
+  for _, name in ipairs(cache.order) do
+    local f = cache.feeds[name]
+    if f.status ~= "ok" then
+      local data = f.fetched == "never" and "no cached events" or ("events from " .. f.fetched)
+      out = out .. "\n- _" .. name .. " " .. f.status .. ", " .. data .. "_"
+    end
+  end
+  return out .. "\n\n_Calendar refreshed " .. (cache.refreshed or "never") .. "_"
+end
+
+-- Markdown list of reminders for a date ("YYYY-MM-DD"), read from the reminders cache only.
+-- On today's date it also lists overdue reminders. Used by journal pages and the Today page.
+function Calendar.remindersForDate(dateStr)
+  local cfg = Calendar.config()
+  if not cfg.reminders then return "- Reminders not configured (calendar.reminders in CONFIG)" end
+  local cache = Calendar.readCache(Calendar.REMINDERS_CACHE_PAGE)
+  local feed = cache and cache.feeds["Reminders"]
+  if not feed then return "- No reminder data yet. Run the command **Calendar: Refresh**." end
+  local result = Calendar.remindersForDay(Calendar.parseTodos(feed.ics), dateStr, cfg.timezone, Calendar.today())
+  local out = Calendar.formatReminders(result, cfg.timezone)
+  if feed.status ~= "ok" then
+    local data = feed.fetched == "never" and "no cached reminders" or ("data from " .. feed.fetched)
+    out = out .. "\n- _Stale: reminders " .. feed.status .. ", " .. data .. "_"
+  end
+  return out .. "\n\n_Reminders refreshed " .. (cache.refreshed or "never") .. "_"
+end
+
+-- Replaces the body of the section under `heading` (up to the next # or ## heading).
+-- Returns newText, found.
+function Calendar.replaceSection(text, heading, body)
+  local lines = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+  local startIdx
+  for i, line in ipairs(lines) do
+    if line == heading then startIdx = i break end
+  end
+  if not startIdx then return text, false end
+  local endIdx = startIdx + 1
+  while endIdx <= #lines and not lines[endIdx]:match("^##?%s") do endIdx = endIdx + 1 end
+
+  local out = {}
+  for i = 1, startIdx do out[#out + 1] = lines[i] end
+  out[#out + 1] = body
+  if endIdx <= #lines then out[#out + 1] = "" end
+  for i = endIdx, #lines do out[#out + 1] = lines[i] end
+  return table.concat(out, "\n"), true
+end
+
+command.define {
+  name = "Calendar: Refresh",
+  run = function()
+    editor.flashNotification("Calendar: refreshing...")
+    local summary = Calendar.refresh()
+    local date = editor.getCurrentPage():match("^Journal/(%d%d%d%d%-%d%d%-%d%d)$")
+    if date then
+      local text = editor.getText()
+      local updated = 0
+      for _, section in ipairs({
+        { Calendar.SCHEDULE_HEADING, Calendar.forDate },
+        { Calendar.REMINDERS_HEADING, Calendar.remindersForDate },
+      }) do
+        local newText, found = Calendar.replaceSection(text, section[1], section[2](date))
+        if found then text, updated = newText, updated + 1 end
+      end
+      if updated > 0 then
+        editor.setText(text)
+        summary = summary .. "; updated " .. updated .. " section(s) on this page"
+      end
+    else
+      codeWidget.refreshAll()
+    end
+    editor.flashNotification(summary)
+  end
+}
+```
+
+### Tests
+
+Tests for the functions above, run against sample ICS text. They use only the pure core (parsing, recurrence, formatting), so they never touch the network or the cache.
+
+Results render below every time this page loads. Each line is PASS or FAIL. A FAIL shows the expected and actual output, with lines joined by " / ".
+
+${Calendar.runTests()}
+
+```space-lua
+Calendar = Calendar or {}
+
+local TZ = "America/New_York"
+
+local function wrap(vevents)
+  return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" .. vevents .. "END:VCALENDAR\r\n"
+end
+
+local SINGLE = wrap([[
+BEGIN:VEVENT
+UID:single@test
+DTSTART:20261205T140000Z
+DTEND:20261205T150000Z
+SUMMARY:Dentist #teeth
+LOCATION:Main St\, Suite 2
+DESCRIPTION:should not appear
+BEGIN:VALARM
+TRIGGER:-PT10M
+SUMMARY:alarm summary should be ignored
+END:VALARM
+END:VEVENT
+]])
+
+local ALL_DAY = wrap([[
+BEGIN:VEVENT
+UID:allday@test
+DTSTART;VALUE=DATE:20261205
+DTEND;VALUE=DATE:20261206
+SUMMARY:Holiday
+END:VEVENT
+BEGIN:VEVENT
+UID:timed@test
+DTSTART;TZID=America/New_York:20261205T080000
+DTEND;TZID=America/New_York:20261205T083000
+SUMMARY:Breakfast
+END:VEVENT
+]])
+
+-- Thursdays and Saturdays 09:30 New York time, 28 Nov cancelled,
+-- 3 Dec instance moved to 5 Dec 16:00
+local WEEKLY = wrap([[
+BEGIN:VEVENT
+UID:weekly@test
+DTSTART;TZID=America/New_York:20261001T093000
+DTEND;TZID=America/New_York:20261001T100000
+RRULE:FREQ=WEEKLY;BYDAY=TH,SA
+EXDATE;TZID=America/New_York:20261128T093000
+SUMMARY:Standup
+END:VEVENT
+BEGIN:VEVENT
+UID:weekly@test
+RECURRENCE-ID;TZID=America/New_York:20261203T093000
+DTSTART;TZID=America/New_York:20261205T160000
+DTEND;TZID=America/New_York:20261205T163000
+SUMMARY:Standup (moved)
+END:VEVENT
+]])
+
+local MORE_RULES = wrap([[
+BEGIN:VEVENT
+UID:monthly@test
+DTSTART;TZID=Europe/Berlin:20260105T170000
+DTEND;TZID=Europe/Berlin:20260105T180000
+RRULE:FREQ=MONTHLY;BYDAY=1SA
+SUMMARY:Berlin call
+END:VEVENT
+BEGIN:VEVENT
+UID:yearly@test
+DTSTART;VALUE=DATE:19901205
+DTEND;VALUE=DATE:19901206
+RRULE:FREQ=YEARLY
+SUMMARY:Birthday
+END:VEVENT
+BEGIN:VEVENT
+UID:count@test
+DTSTART;TZID=America/New_York:20261201T080000
+DTEND;TZID=America/New_York:20261201T083000
+RRULE:FREQ=DAILY;COUNT=3
+SUMMARY:Three mornings
+END:VEVENT
+BEGIN:VEVENT
+UID:until@test
+DTSTART;TZID=America/New_York:20261101T120000
+DTEND;TZID=America/New_York:20261101T130000
+RRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20261205T045959Z
+SUMMARY:Every other day
+END:VEVENT
+]])
+
+local NOTES = wrap([[
+BEGIN:VEVENT
+UID:zone@test
+DTSTART;TZID=Mars/Olympus:20261205T120000
+DTEND;TZID=Mars/Olympus:20261205T130000
+SUMMARY:Unknown zone
+END:VEVENT
+BEGIN:VEVENT
+UID:setpos@test
+DTSTART:20260101T170000Z
+RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1
+SUMMARY:Last weekday
+END:VEVENT
+BEGIN:VEVENT
+UID:cancelled@test
+DTSTART:20261205T200000Z
+STATUS:CANCELLED
+SUMMARY:Cancelled
+END:VEVENT
+]])
+
+-- { name, ics, date, expected markdown }
+local CASES = {
+  { "single event, UTC converted, markdown escaped", SINGLE, "2026-12-05",
+    "- 09:00-10:00 Dentist \\#teeth (Main St, Suite 2)" },
+  { "single event, other day", SINGLE, "2026-12-06", "- No events" },
+  { "all-day first, then timed", ALL_DAY, "2026-12-05",
+    "- All day Holiday\n- 08:00-08:30 Breakfast" },
+  { "all-day event ends at DTEND (exclusive)", ALL_DAY, "2026-12-06", "- No events" },
+  { "weekly BYDAY, normal Thursday", WEEKLY, "2026-11-26", "- 09:30-10:00 Standup" },
+  { "weekly EXDATE removes 28 Nov", WEEKLY, "2026-11-28", "- No events" },
+  { "override removes original 3 Dec", WEEKLY, "2026-12-03", "- No events" },
+  { "override shows on its new day, sorted", WEEKLY, "2026-12-05",
+    "- 09:30-10:00 Standup\n- 16:00-16:30 Standup (moved)" },
+  { "weekly keeps 09:30 before DST end", WEEKLY, "2026-10-29", "- 09:30-10:00 Standup" },
+  { "weekly keeps 09:30 after DST end", WEEKLY, "2026-11-05", "- 09:30-10:00 Standup" },
+  { "monthly 1SA in Berlin time, yearly all-day", MORE_RULES, "2026-12-05",
+    "- All day Birthday\n- 11:00-12:00 Berlin call" },
+  { "COUNT=3 includes the third day", MORE_RULES, "2026-12-03",
+    "- 08:00-08:30 Three mornings\n- 12:00-13:00 Every other day" },
+  { "COUNT=3 stops after the third day", MORE_RULES, "2026-12-04", "- No events" },
+  { "UNTIL stops the series", MORE_RULES, "2026-12-05",
+    "- All day Birthday\n- 11:00-12:00 Berlin call" },
+  { "unknown zone and unsupported rule are noted, cancelled hidden", NOTES, "2026-12-05",
+    "- 12:00-13:00 Unknown zone\n"
+      .. "- _Note: Recurrence not supported, skipped: Last weekday \\[FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\\]_\n"
+      .. "- _Note: Unknown time zone Mars/Olympus, shown as America/New\\_York time_" },
+}
+
+-- Reminders in Tasks.org's format: DUE only (no DTSTART), timed DUE with TZID and :01 seconds,
+-- all-day DUE as VALUE=DATE, repeats rolled forward by rewriting DUE.
+-- "Take statin pill" was completed on 6 Dec, so Tasks.org rolled its DUE to 7 Dec.
+local TODOS = wrap([[
+BEGIN:VTODO
+UID:1001
+DUE;TZID=America/New_York:20261207T093001
+SUMMARY:Dentist call
+END:VTODO
+BEGIN:VTODO
+UID:1002
+DUE;VALUE=DATE:20261207
+SUMMARY:Renew passport #admin
+DESCRIPTION:Bring photos
+END:VTODO
+BEGIN:VTODO
+UID:1003
+DUE;TZID=America/New_York:20261207T210001
+RRULE:FREQ=DAILY
+SUMMARY:Take statin pill
+END:VTODO
+BEGIN:VTODO
+UID:1004
+DUE;TZID=America/New_York:20261207T090001
+RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR
+SUMMARY:Process inboxes
+END:VTODO
+BEGIN:VTODO
+UID:1005
+DUE;VALUE=DATE:20261207
+STATUS:COMPLETED
+COMPLETED:20261207T140000Z
+SUMMARY:Completed task
+END:VTODO
+BEGIN:VTODO
+UID:1006
+DUE;VALUE=DATE:20261207
+COMPLETED:20261207T140000Z
+SUMMARY:Completed without status
+END:VTODO
+BEGIN:VTODO
+UID:1007
+DUE;VALUE=DATE:20261203
+SUMMARY:Call plumber
+END:VTODO
+BEGIN:VTODO
+UID:1008
+DUE;TZID=America/New_York:20261204T170001
+SUMMARY:Send invoice
+END:VTODO
+BEGIN:VTODO
+UID:1009
+SUMMARY:No due date, never listed
+END:VTODO
+]])
+
+-- { name, date, today, expected markdown }
+local REMINDER_CASES = {
+  { "today: overdue first, timed by time, then all-day; completed hidden", "2026-12-07", "2026-12-07",
+    "- **Overdue**\n  - 2026-12-03 Call plumber\n  - 2026-12-04 17:00 Send invoice\n"
+      .. "- 09:00 Process inboxes\n- 09:30 Dentist call\n- 21:00 Take statin pill\n"
+      .. "- All day Renew passport \\#admin" },
+  { "DUE rolled forward: statin done today is not listed", "2026-12-06", "2026-12-06",
+    "- **Overdue**\n  - 2026-12-03 Call plumber\n  - 2026-12-04 17:00 Send invoice" },
+  { "future day: daily and weekday repeats, no overdue group", "2026-12-08", "2026-12-07",
+    "- 09:00 Process inboxes\n- 21:00 Take statin pill" },
+  { "weekly BYDAY skips the weekend", "2026-12-12", "2026-12-07", "- 21:00 Take statin pill" },
+  { "nothing due", "2026-12-05", "2026-12-01", "- No reminders" },
+}
+
+local function oneLine(s) return (s:gsub("\n", " / ")) end
+
+function Calendar.runTests()
+  local lines, failed = {}, 0
+  local function check(name, expected, actual)
+    if expected == actual then
+      lines[#lines + 1] = "- PASS " .. name
+    else
+      failed = failed + 1
+      lines[#lines + 1] = "- **FAIL** " .. name .. "\n  - expected: `" .. oneLine(expected)
+        .. "`\n  - actual: `" .. oneLine(tostring(actual)) .. "`"
+    end
+  end
+
+  for _, c in ipairs(CASES) do
+    local ok, actual = pcall(function()
+      local result = Calendar.eventsForDay(Calendar.parseEvents(c[2]), c[3], TZ)
+      return Calendar.formatEvents(result, TZ, false)
+    end)
+    check(c[1] .. " (" .. c[3] .. ")", c[4], ok and actual or ("error: " .. tostring(actual)))
+  end
+
+  local todos = Calendar.parseTodos(TODOS)
+  for _, c in ipairs(REMINDER_CASES) do
+    local ok, actual = pcall(function()
+      return Calendar.formatReminders(Calendar.remindersForDay(todos, c[2], TZ, c[3]), TZ)
+    end)
+    check("reminders: " .. c[1] .. " (" .. c[2] .. ")", c[4], ok and actual or ("error: " .. tostring(actual)))
+  end
+
+  -- Cache trimming keeps only the properties the parser reads
+  local raw = Calendar.parseEvents(SINGLE, true)[1].raw
+  check("cache drops DESCRIPTION and VALARM", "false false",
+    tostring(raw:find("DESCRIPTION", 1, true) ~= nil) .. " " .. tostring(raw:find("TRIGGER", 1, true) ~= nil))
+
+  -- Section replacement on a journal page
+  local page = "# 2026-12-05\n\n## Focus\n- a\n\n## Schedule\n- old 1\n- old 2\n\n## Notes\n- n\n"
+  local newText, found = Calendar.replaceSection(page, "## Schedule", "- new")
+  local todoRaw = Calendar.parseTodos(TODOS, true)[2].raw
+  check("reminder cache keeps DUE and DESCRIPTION", "true true",
+    tostring(todoRaw:find("DUE;VALUE=DATE", 1, true) ~= nil) .. " " .. tostring(todoRaw:find("DESCRIPTION", 1, true) ~= nil))
+
+  check("replaceSection swaps only the Schedule body",
+    "# 2026-12-05\n\n## Focus\n- a\n\n## Schedule\n- new\n\n## Notes\n- n\n", found and newText or "not found")
+
+  table.insert(lines, 1, (failed == 0 and "**All " or ("**" .. failed .. " of ")) .. (#lines) .. " tests "
+    .. (failed == 0 and "passed**" or "failed**"))
+  return table.concat(lines, "\n")
+end
+```

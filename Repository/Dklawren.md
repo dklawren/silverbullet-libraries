@@ -56,4 +56,8 @@ name: "SuperProductivity for Silverbullet"
 uri: github:dklawren/silverbullet-libraries/SuperProductivity.md
 website: https://github.com/dklawren/silverbullet-libraries/blob/main/SuperProductivity.md
 description: "Adds the ability to query, add, complete, and view tasks in SuperProductivity."
-
+---
+name: "Calendar for Silverbullet"
+uri: github:dklawren/silverbullet-libraries/Calendar.md
+website: https://github.com/dklawren/silverbullet-libraries/blob/main/Calendar.md
+description: "Show events from private ICS calendar feeds (such as Google Calendar) on journal pages."
