@@ -15,6 +15,7 @@ Shows events from private ICS feeds (Google Calendar "Secret address in iCal for
 - Reminders: `${Calendar.remindersForDate("2026-12-05")}` lists open VTODOs from a CalDAV collection (e.g. Radicale synced by Tasks.org), with an Overdue group on today's date. Config: `reminders = { url, username, password }` in the `calendar` table. Journal pages use it, so each keeps a record of its day.
 - Reminders widget: `${Calendar.remindersWidget(Calendar.today())}` is the same list, live, with Done buttons. Use it on a working page such as Today. It shows the cache's current state, so it is not a record of past days.
 - Done buttons: each reminder's current instance has a **Done** button. A repeating reminder moves to its next occurrence after its current DUE (as Tasks.org does), any other is marked COMPLETED. Only the changed properties are rewritten, and the save is refused if the reminder changed elsewhere since it was read (ETag). Each to-do must be stored as `<UID>.ics` in the collection, as Tasks.org's sync does. Repeats with COUNT, or rules this page cannot expand, are refused with a message.
+- Inbox: `Calendar.inboxItems()` returns the open to-dos of a CalDAV capture list (e.g. Tasks.org's "Inbox"), read live, as rows `{ uid, summary, description, due }`. `Calendar.removeInboxItem(uid)` deletes one once it is filed elsewhere; agents triaging the inbox call both through the Lua API. Config: `inbox = { url, username, password }` in the `calendar` table.
 - Supported recurrence: DAILY (BYDAY), WEEKLY (BYDAY, WKST), MONTHLY (BYMONTHDAY, BYDAY with ordinals), YEARLY (BYMONTH, plus BYMONTHDAY or BYDAY with ordinals when BYMONTH is given), INTERVAL, COUNT, UNTIL, EXDATE, RECURRENCE-ID overrides. Other rules are skipped, and a note names them under the list.
 - Time zones: Space Lua has no tz database, so the `Calendar.zones` table below defines offsets and US/EU DST rules. An unknown TZID is shown as if it were in the target zone, with a note.
 - Tests: see the Tests section at the end of this page.
@@ -27,6 +28,9 @@ config.set("calendar", {
     { name = "Personal", url = "https://calendar.google.com/calendar/ical/.../basic.ics" },
     { name = "Work", url = "https://calendar.google.com/calendar/ical/.../basic.ics" },
   },
+  -- Optional, CalDAV to-do collections:
+  reminders = { url = "https://dav.example.com/user/<reminders-id>/", username = "...", password = "..." },
+  inbox = { url = "https://dav.example.com/user/<inbox-id>/", username = "...", password = "..." },
 })
 ```
 
@@ -898,6 +902,7 @@ function Calendar.config()
     timezone = cfg.timezone or "America/New_York",
     feeds = cfg.feeds or {},
     reminders = cfg.reminders, -- { url, username, password } or nil
+    inbox = cfg.inbox, -- { url, username, password } or nil
   }
 end
 
@@ -1096,6 +1101,11 @@ local function urlEncode(s)
   return (s:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end))
 end
 
+-- URL of the to-do with this UID in collection r, stored as <UID>.ics as Tasks.org's sync does
+local function todoUrl(r, uid)
+  return (r.url:gsub("/*$", "/")) .. urlEncode(uid) .. ".ics"
+end
+
 -- One request to the reminders server, or nil on a network error. A body is sent as UTF-8 bytes
 -- with an explicit Content-Length: SilverBullet's proxy streams request bodies (chunked transfer
 -- encoding), and servers that size the body from Content-Length, such as Radicale, read it as empty.
@@ -1124,7 +1134,7 @@ function Calendar.completeReminder(uid)
   local cfg = Calendar.config()
   local r = cfg.reminders
   if not (r and r.url) then return false, "reminders not configured" end
-  local url = (r.url:gsub("/*$", "/")) .. urlEncode(uid) .. ".ics"
+  local url = todoUrl(r, uid)
   local now = Calendar.formatWall(nowWall(cfg.timezone), true)
 
   local got = caldavRequest(r, "GET", url)
@@ -1158,6 +1168,58 @@ function Calendar.completeReminder(uid)
   if not succeeded(put) then return false, "could not save the reminder (" .. failure(put) .. ")" end
   Calendar.refreshReminders(cfg, now)
   return true, nextDt and ("next due " .. Calendar.formatDate(nextDt.day)) or "completed"
+end
+
+-- ---------- Inbox (CalDAV capture list) ----------
+-- A to-do collection used as a capture inbox, such as Tasks.org's "Inbox" list. It is read live
+-- (no cache page) by whoever triages it, and each item is removed once it is filed elsewhere.
+
+-- Open to-dos in inbox ICS text as rows { uid, summary, description, due }, in server order.
+-- due is "YYYY-MM-DD" (all-day), "YYYY-MM-DD HH:MM" (wall time; UTC converted to tzName), or nil.
+function Calendar.inboxRows(icsText, tzName)
+  local rows = {}
+  for _, t in ipairs(Calendar.parseTodos(icsText)) do
+    if t.uid and Calendar.isOpenTodo(t) then
+      local due
+      if t.due and t.due.allDay then
+        due = Calendar.formatDate(t.due.day)
+      elseif t.due then
+        local wall = t.due.day * 86400 + t.due.secs
+        if t.due.utc then wall = Calendar.utcToWall(Calendar.zone(tzName), wall) end
+        due = Calendar.formatWall(wall, true)
+      end
+      rows[#rows + 1] = { uid = t.uid, summary = t.summary or "", description = t.description, due = due }
+    end
+  end
+  return rows
+end
+
+-- Open inbox items, fetched from the server now. Returns rows (see Calendar.inboxRows), or nil and
+-- a reason. The reason never contains the URL or credentials.
+function Calendar.inboxItems()
+  local cfg = Calendar.config()
+  local r = cfg.inbox
+  if not (r and r.url) then return nil, "inbox not configured (calendar.inbox in CONFIG)" end
+  local resp = caldavRequest(r, "GET", r.url)
+  if not succeeded(resp) then return nil, "could not read the inbox (" .. failure(resp) .. ")" end
+  return Calendar.inboxRows((type(resp.body) == "string" and resp.body or ""):gsub("\r\n", "\n"), cfg.timezone)
+end
+
+-- Deletes the inbox item with this UID from the server, once it has been filed elsewhere.
+-- Returns ok, message; the message never contains the URL or credentials.
+function Calendar.removeInboxItem(uid)
+  local r = Calendar.config().inbox
+  if not (r and r.url) then return false, "inbox not configured (calendar.inbox in CONFIG)" end
+  local resp = caldavRequest(r, "DELETE", todoUrl(r, uid))
+  if succeeded(resp) then return true, "removed" end
+  if not (resp and resp.status == 404) then return false, "could not remove (" .. failure(resp) .. ")" end
+  -- Not at <UID>.ics: either already gone, or stored under another file name
+  local items, reason = Calendar.inboxItems()
+  if not items then return false, reason end
+  for _, item in ipairs(items) do
+    if item.uid == uid then return false, "stored under another file name; remove it in the app" end
+  end
+  return true, "already removed"
 end
 
 -- ---------- Reminders widget ----------
@@ -1264,7 +1326,7 @@ command.define {
 
 ### Tests
 
-Tests for the functions above, run against sample ICS text. They use only pure functions (parsing, recurrence, formatting, rolling reminders forward with `nextDue` and `completeTodoText`, and the text helpers `formatCache`, `parseCache` and `replaceSection`), so they never touch the network or write a page.
+Tests for the functions above, run against sample ICS text. They use only pure functions (parsing, recurrence, formatting, inbox rows, rolling reminders forward with `nextDue` and `completeTodoText`, and the text helpers `formatCache`, `parseCache` and `replaceSection`), so they never touch the network or write a page.
 
 Results render below every time this page loads. Each line is PASS or FAIL. A FAIL shows the expected and actual output, with lines joined by " / ".
 
@@ -1622,6 +1684,25 @@ function Calendar.runTests()
   check("reminderRows: Done on overdue and current instances, not on later repeats",
     "1007 1008 1004 1001 1003 1002 | - -",
     doneUids("2026-12-07", "2026-12-07") .. " | " .. doneUids("2026-12-08", "2026-12-07"))
+
+  -- Inbox rows: open to-dos only, due formatted for filing as vault attributes
+  local inboxLines = {}
+  for _, row in ipairs(Calendar.inboxRows(TODOS .. wrap([[
+BEGIN:VTODO
+UID:1010
+DUE:20261207T150000Z
+SUMMARY:UTC due
+END:VTODO
+]]), TZ)) do
+    inboxLines[#inboxLines + 1] = row.uid .. " " .. (row.due or "-") .. " " .. row.summary
+      .. (row.description and (" (" .. row.description .. ")") or "")
+  end
+  check("inboxRows: open only, all-day, timed, UTC converted, no due",
+    "1001 2026-12-07 09:30 Dentist call / 1002 2026-12-07 Renew passport #admin (Bring photos) / "
+      .. "1003 2026-12-07 21:00 Take statin pill / 1004 2026-12-07 09:00 Process inboxes / "
+      .. "1007 2026-12-03 Call plumber / 1008 2026-12-04 17:00 Send invoice / "
+      .. "1009 - No due date, never listed / 1010 2026-12-07 10:00 UTC due",
+    table.concat(inboxLines, " / "))
 
   -- Cache page round trip: backticks in a title and an empty feed survive
   local ics = "BEGIN:VEVENT\nSUMMARY:use ```code``` here\nEND:VEVENT\n"
