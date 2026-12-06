@@ -10,9 +10,11 @@ Shows events from private ICS feeds (Google Calendar "Secret address in iCal for
 - Config: `config.set("calendar", { timezone = "America/New_York", feeds = { { name = "...", url = "..." } } })` in CONFIG.md. Feed URLs are secrets: never write them to a page or log.
 - Cache: [[Calendar/cache]] holds the fetched events (trimmed to roughly -30 to +90 days, recurring series kept whole). Written only by `Calendar: Refresh`.
 - Use: `${Calendar.forDate("2026-12-05")}` returns a markdown list. All-day events come first, then timed events sorted by start.
-- Command `Calendar: Refresh` fetches all feeds and reminders, rewrites both caches, and replaces the `## Schedule` and `## Reminders` sections of the journal page that is open. When the page has neither section, its live widgets re-render instead.
+- Command `Calendar: Refresh` fetches all feeds and reminders, rewrites both caches, and, when today's journal page is open, replaces its `## Schedule` and `## Reminders` sections. Journals of other days are never rewritten: they keep the snapshot of their own day, which the caches can no longer rebuild. On other pages, live widgets re-render instead.
 - Event text is markdown-escaped (including `$`), so a title such as `${...}` from someone else's invite is never run as Lua when it is written into a page.
-- Reminders: `${Calendar.remindersForDate("2026-12-05")}` lists open VTODOs from a CalDAV collection (e.g. Radicale synced by Tasks.org), with an Overdue group on today's date. Config: `reminders = { url, username, password }` in the `calendar` table.
+- Reminders: `${Calendar.remindersForDate("2026-12-05")}` lists open VTODOs from a CalDAV collection (e.g. Radicale synced by Tasks.org), with an Overdue group on today's date. Config: `reminders = { url, username, password }` in the `calendar` table. Journal pages use it, so each keeps a record of its day.
+- Reminders widget: `${Calendar.remindersWidget(Calendar.today())}` is the same list, live, with Done buttons. Use it on a working page such as Today. It shows the cache's current state, so it is not a record of past days.
+- Done buttons: each reminder's current instance has a **Done** button. A repeating reminder moves to its next occurrence after its current DUE (as Tasks.org does), any other is marked COMPLETED. Only the changed properties are rewritten, and the save is refused if the reminder changed elsewhere since it was read (ETag). Each to-do must be stored as `<UID>.ics` in the collection, as Tasks.org's sync does. Repeats with COUNT, or rules this page cannot expand, are refused with a message.
 - Supported recurrence: DAILY (BYDAY), WEEKLY (BYDAY, WKST), MONTHLY (BYMONTHDAY, BYDAY with ordinals), YEARLY (BYMONTH, plus BYMONTHDAY or BYDAY with ordinals when BYMONTH is given), INTERVAL, COUNT, UNTIL, EXDATE, RECURRENCE-ID overrides. Other rules are skipped, and a note names them under the list.
 - Time zones: Space Lua has no tz database, so the `Calendar.zones` table below defines offsets and US/EU DST rules. An unknown TZID is shown as if it were in the target zone, with a note.
 - Tests: see the Tests section at the end of this page.
@@ -184,25 +186,28 @@ local function unescapeText(v)
   return (v:gsub("\\(.)", function(c) return ICS_ESCAPES[c] or c end))
 end
 
--- "NAME;P1=a;P2=\"b\":value" -> name, params, value
-local function parseLine(line)
+-- Position of the colon that starts a content line's value (colons in quoted params skipped)
+local function valueColon(line)
   local colon = line:find(":", 1, true)
   if not colon then return nil end
   local quote = line:find('"', 1, true)
-  if quote and quote < colon then
-    local inQuote = false
-    colon = nil
-    for i = 1, #line do
-      local c = line:sub(i, i)
-      if c == '"' then
-        inQuote = not inQuote
-      elseif c == ":" and not inQuote then
-        colon = i
-        break
-      end
+  if not quote or quote > colon then return colon end
+  local inQuote = false
+  for i = 1, #line do
+    local c = line:sub(i, i)
+    if c == '"' then
+      inQuote = not inQuote
+    elseif c == ":" and not inQuote then
+      return i
     end
-    if not colon then return nil end
   end
+  return nil
+end
+
+-- "NAME;P1=a;P2=\"b\":value" -> name, params, value
+local function parseLine(line)
+  local colon = valueColon(line)
+  if not colon then return nil end
   local head = line:sub(1, colon - 1)
   local params = {}
   local name
@@ -496,7 +501,10 @@ local function addIfOnDay(ctx, ev, occ)
   if occ.allDay then
     local days = math.max(1, ev.durDays)
     if occ.day <= ctx.targetDay and ctx.targetDay < occ.day + days then
-      emit(ctx, occ, { allDay = true, summary = ev.summary, location = ev.location, feed = ev.feed })
+      emit(ctx, occ, {
+        allDay = true, day = occ.day, uid = ev.uid,
+        summary = ev.summary, location = ev.location, feed = ev.feed,
+      })
     end
     return
   end
@@ -504,7 +512,7 @@ local function addIfOnDay(ctx, ev, occ)
   local e = s + math.max(ev.durSec, 1)
   if s < ctx.dayEnd and e > ctx.dayStart then
     emit(ctx, occ, {
-      startUtc = s, endUtc = s + ev.durSec,
+      startUtc = s, endUtc = s + ev.durSec, day = occ.day, uid = ev.uid,
       summary = ev.summary, location = ev.location, feed = ev.feed,
     })
   end
@@ -623,7 +631,7 @@ function Calendar.remindersForDay(todos, dateStr, tzName, overdueAsOf)
   local zone = Calendar.zone(tzName)
   local targetDay = Calendar.dayFromDate(dateStr)
   local ctx = { zone = zone }
-  local overdue, current = {}, {}
+  local overdue, current, anchorDay = {}, {}, {}
   for _, t in ipairs(todos) do
     local anchor = t.due or t.start
     if anchor and Calendar.isOpenTodo(t) then
@@ -634,9 +642,10 @@ function Calendar.remindersForDay(todos, dateStr, tzName, overdueAsOf)
       if overdueAsOf == dateStr and localDay < targetDay then
         overdue[#overdue + 1] = {
           allDay = anchor.allDay, day = localDay, startUtc = startUtc, wall = wall,
-          summary = t.summary, priority = t.priority,
+          uid = t.uid, summary = t.summary, priority = t.priority,
         }
       else
+        if t.uid then anchorDay[t.uid] = anchor.day end
         current[#current + 1] = {
           uid = t.uid, summary = t.summary, location = t.location, rrule = t.rrule,
           exdates = t.exdates, recurrenceId = t.recurrenceId, status = t.status, start = anchor,
@@ -646,6 +655,8 @@ function Calendar.remindersForDay(todos, dateStr, tzName, overdueAsOf)
   end
 
   local result = Calendar.eventsForDay(current, dateStr, tzName, true)
+  -- Only the instance at DUE is the to-do itself; later days show repeats not yet rolled to
+  for _, r in ipairs(result.events) do r.current = r.uid ~= nil and anchorDay[r.uid] == r.day end
   table.sort(overdue, function(a, b)
     if a.wall ~= b.wall then return a.wall < b.wall end
     return (a.summary or "") < (b.summary or "")
@@ -685,25 +696,158 @@ function Calendar.formatEvents(result, tzName, showFeed)
   return table.concat(lines, "\n")
 end
 
--- result: from remindersForDay. Overdue group first, then timed reminders by time, then all-day.
-function Calendar.formatReminders(result, tzName)
+-- Display rows for a remindersForDay result, shared by the markdown list and the live widget:
+-- { overdue = rows, reminders = rows }, each row { when, summary, uid }. uid is set only where
+-- the row can be completed: overdue items and a reminder's current instance, not later repeats.
+function Calendar.reminderRows(result, tzName)
   local zone = Calendar.zone(tzName)
-  local lines = {}
-  if #result.overdue > 0 then
-    lines[#lines + 1] = "- **Overdue**"
-    for _, o in ipairs(result.overdue) do
-      local when = o.allDay and Calendar.formatDate(o.day)
-        or Calendar.formatWall(Calendar.utcToWall(zone, o.startUtc), true)
-      lines[#lines + 1] = "  - " .. when .. " " .. escapeMd(o.summary or "(no title)")
-    end
+  local rows = { overdue = {}, reminders = {} }
+  for _, o in ipairs(result.overdue) do
+    rows.overdue[#rows.overdue + 1] = {
+      when = o.allDay and Calendar.formatDate(o.day)
+        or Calendar.formatWall(Calendar.utcToWall(zone, o.startUtc), true),
+      summary = o.summary or "(no title)", uid = o.uid,
+    }
   end
   for _, r in ipairs(result.reminders) do
-    local when = r.allDay and "All day" or Calendar.formatWall(Calendar.utcToWall(zone, r.startUtc))
-    lines[#lines + 1] = "- " .. when .. " " .. escapeMd(r.summary or "(no title)")
+    rows.reminders[#rows.reminders + 1] = {
+      when = r.allDay and "All day" or Calendar.formatWall(Calendar.utcToWall(zone, r.startUtc)),
+      summary = r.summary or "(no title)", uid = r.current and r.uid or nil,
+    }
   end
+  return rows
+end
+
+-- result: from remindersForDay. Overdue group first, then timed reminders by time, then all-day.
+function Calendar.formatReminders(result, tzName)
+  local rows = Calendar.reminderRows(result, tzName)
+  local lines = {}
+  if #rows.overdue > 0 then
+    lines[#lines + 1] = "- **Overdue**"
+    for _, o in ipairs(rows.overdue) do lines[#lines + 1] = "  - " .. o.when .. " " .. escapeMd(o.summary) end
+  end
+  for _, r in ipairs(rows.reminders) do lines[#lines + 1] = "- " .. r.when .. " " .. escapeMd(r.summary) end
   if #lines == 0 then lines[1] = "- No reminders" end
   for _, n in ipairs(result.notes) do lines[#lines + 1] = "- _Note: " .. escapeMd(n) .. "_" end
   return table.concat(lines, "\n")
+end
+
+-- ---------- Completing reminders ----------
+-- Date-time table -> ICS value: "20261207", "20261207T093001" or "20261207T143001Z"
+function Calendar.formatIcsDateTime(dt)
+  local y, m, d = Calendar.civilFromDays(dt.day)
+  local s = string.format("%04d%02d%02d", y, m, d)
+  if dt.allDay then return s end
+  s = s .. string.format("T%02d%02d%02d", fdiv(dt.secs, 3600), fdiv(mod(dt.secs, 3600), 60), mod(dt.secs, 60))
+  return dt.utc and s .. "Z" or s
+end
+
+-- Next instance of a repeating to-do, the way Tasks.org rolls it: the first occurrence after the
+-- current DUE (DTSTART when there is no DUE), same time of day and zone.
+-- Returns the new date-time, or nil when the series has ended (UNTIL passed): complete it then.
+-- Returns nil, reason when the rule cannot be rolled here.
+function Calendar.nextDue(todo)
+  local anchor = todo.due or todo.start
+  if not (anchor and todo.rrule) then return nil, "not a repeating to-do" end
+  local rule = parseRRule(todo.rrule)
+  -- COUNT cannot be tracked: Tasks.org rewrites DUE and keeps no history of past instances
+  if rule.unsupported or rule.count then return nil, "repeat rule not supported: " .. todo.rrule end
+  local nextDay
+  eachOccurrenceDay(rule, anchor.day, anchor.day + 1, function(d)
+    if d <= anchor.day then return true end
+    nextDay = d
+    return false
+  end)
+  if not nextDay or (rule.untilDt and nextDay > rule.untilDt.day) then return nil end
+  return { day = nextDay, secs = anchor.secs, allDay = anchor.allDay, utc = anchor.utc, tzid = anchor.tzid }
+end
+
+-- Rewrites a reminder's ICS resource (as served by CalDAV) to complete it. With nextDt the to-do
+-- repeats: DUE moves to nextDt's day, and DTSTART moves by the same number of days. Without it
+-- the to-do is marked COMPLETED. stamp ("YYYYMMDDTHHMMSSZ") goes into COMPLETED, LAST-MODIFIED and
+-- DTSTAMP, and SEQUENCE is bumped when present. Every other line, its folding and the line ending
+-- are kept as they are, so alarms and client-specific properties survive.
+-- Errors unless the resource holds exactly one VTODO.
+local SET_ORDER = { "STATUS", "COMPLETED", "PERCENT-COMPLETE", "LAST-MODIFIED", "DTSTAMP" }
+
+function Calendar.completeTodoText(ics, stamp, nextDt)
+  local eol = ics:find("\r\n", 1, true) and "\r\n" or "\n"
+  -- Logical content lines: each group is a line plus its folded continuation lines
+  local groups = {}
+  local text = ics:gsub("\r\n", "\n"):gsub("\n+$", "")
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    if line:match("^[ \t]") and #groups > 0 then
+      table.insert(groups[#groups], line)
+    else
+      groups[#groups + 1] = { line }
+    end
+  end
+
+  -- The VTODO's own properties (not those of a nested VALARM) and its END line
+  local props, endIdx, todoCount, depth = {}, nil, 0, 0
+  for i, g in ipairs(groups) do
+    local line = g[1]
+    if depth == 0 then
+      if line == "BEGIN:VTODO" then todoCount, depth = todoCount + 1, 1 end
+    elseif line:sub(1, 6) == "BEGIN:" then
+      depth = depth + 1
+    elseif line:sub(1, 4) == "END:" then
+      depth = depth - 1
+      if depth == 0 then endIdx = i end
+    elseif depth == 1 then
+      local colon = valueColon(line)
+      if colon then
+        local head = line:sub(1, colon - 1)
+        props[#props + 1] = { i = i, head = head, name = head:match("^[^;]*"):upper(), value = line:sub(colon + 1) }
+      end
+    end
+  end
+  if todoCount ~= 1 then error("Calendar: expected one VTODO in the reminder, found " .. todoCount) end
+
+  local set = { ["LAST-MODIFIED"] = stamp, DTSTAMP = stamp }
+  local shiftDays
+  if nextDt then
+    -- Shift from the property the instance is anchored on: DUE, else DTSTART (as nextDue does)
+    local anchor = {}
+    for _, p in ipairs(props) do anchor[p.name] = anchor[p.name] or p end
+    local old = anchor.DUE or anchor.DTSTART
+    local oldDt = old and Calendar.parseDateTime(old.value)
+    if not oldDt then error("Calendar: the reminder has no DUE to move") end
+    shiftDays = nextDt.day - oldDt.day
+  else
+    set.STATUS, set.COMPLETED, set["PERCENT-COMPLETE"] = "COMPLETED", stamp, "100"
+  end
+
+  local replace, seen = {}, {}
+  for _, p in ipairs(props) do
+    seen[p.name] = true
+    if set[p.name] then
+      replace[p.i] = p.name .. ":" .. set[p.name]
+    elseif p.name == "SEQUENCE" then
+      replace[p.i] = "SEQUENCE:" .. ((tonumber(p.value) or 0) + 1)
+    elseif shiftDays and (p.name == "DUE" or p.name == "DTSTART") then
+      local dt = Calendar.parseDateTime(p.value)
+      if dt then
+        dt.day = dt.day + shiftDays
+        replace[p.i] = p.head .. ":" .. Calendar.formatIcsDateTime(dt)
+      end
+    end
+  end
+
+  local out = {}
+  for i, g in ipairs(groups) do
+    if i == endIdx then
+      for _, name in ipairs(SET_ORDER) do
+        if set[name] and not seen[name] then out[#out + 1] = name .. ":" .. set[name] end
+      end
+    end
+    if replace[i] then
+      out[#out + 1] = replace[i]
+    else
+      for _, l in ipairs(g) do out[#out + 1] = l end
+    end
+  end
+  return table.concat(out, eol) .. eol
 end
 
 -- ---------- Cache trimming ----------
@@ -731,6 +875,12 @@ end
 
 ### Feeds, cache page, command
 
+```space-style
+.calendar-reminder-done {
+  margin-left: 0.5em;
+}
+```
+
 ```space-lua
 Calendar = Calendar or {}
 
@@ -738,6 +888,7 @@ Calendar.CACHE_PAGE = "Calendar/cache"
 Calendar.REMINDERS_CACHE_PAGE = "Calendar/reminders-cache"
 Calendar.SCHEDULE_HEADING = "## Schedule"
 Calendar.REMINDERS_HEADING = "## Reminders"
+Calendar.REMINDERS_CHANGED = "calendar:reminders-changed" -- event: the reminders cache was rewritten
 Calendar.KEEP_DAYS_BEFORE = 30
 Calendar.KEEP_DAYS_AFTER = 90
 
@@ -869,6 +1020,7 @@ function Calendar.refreshReminders(cfg, now)
     return table.concat(raws, "\n"), #raws .. " open"
   end)
   writeCache(Calendar.REMINDERS_CACHE_PAGE, "Reminders cache", now .. " " .. cfg.timezone, { entry })
+  event.dispatch(Calendar.REMINDERS_CHANGED)
   return line
 end
 
@@ -908,21 +1060,152 @@ function Calendar.forDate(dateStr)
   return out .. "\n\n_Calendar refreshed " .. (cache.refreshed or "never") .. "_"
 end
 
--- Markdown list of reminders for a date ("YYYY-MM-DD"), read from the reminders cache only.
--- On today's date it also lists overdue reminders. Used by journal pages and the Today page.
-function Calendar.remindersForDate(dateStr)
-  local cfg = Calendar.config()
-  if not cfg.reminders then return "- Reminders not configured (calendar.reminders in CONFIG)" end
+-- Reminders for a date, read from the reminders cache only. Returns { result, stale, footer },
+-- or nil and a markdown line saying why there is nothing to show.
+local function loadReminders(dateStr, cfg)
+  if not cfg.reminders then return nil, "- Reminders not configured (calendar.reminders in CONFIG)" end
   local cache = Calendar.readCache(Calendar.REMINDERS_CACHE_PAGE)
   local feed = cache and cache.feeds["Reminders"]
-  if not feed then return "- No reminder data yet. Run the command **Calendar: Refresh**." end
-  local result = Calendar.remindersForDay(Calendar.parseTodos(feed.ics), dateStr, cfg.timezone, Calendar.today())
-  local out = Calendar.formatReminders(result, cfg.timezone)
+  if not feed then return nil, "- No reminder data yet. Run the command **Calendar: Refresh**." end
+  local stale
   if feed.status ~= "ok" then
     local data = feed.fetched == "never" and "no cached reminders" or ("data from " .. feed.fetched)
-    out = out .. "\n- _Stale: reminders " .. feed.status .. ", " .. data .. "_"
+    stale = "Stale: reminders " .. feed.status .. ", " .. data
   end
-  return out .. "\n\n_Reminders refreshed " .. (cache.refreshed or "never") .. "_"
+  return {
+    result = Calendar.remindersForDay(Calendar.parseTodos(feed.ics), dateStr, cfg.timezone, Calendar.today()),
+    stale = stale,
+    footer = "Reminders refreshed " .. (cache.refreshed or "never"),
+  }
+end
+
+-- Markdown list of reminders for a date ("YYYY-MM-DD"). On today's date it also lists overdue
+-- reminders. A static snapshot: use Calendar.remindersWidget for one with Done buttons.
+function Calendar.remindersForDate(dateStr)
+  local cfg = Calendar.config()
+  local loaded, message = loadReminders(dateStr, cfg)
+  if not loaded then return message end
+  local out = Calendar.formatReminders(loaded.result, cfg.timezone)
+  if loaded.stale then out = out .. "\n- _" .. loaded.stale .. "_" end
+  return out .. "\n\n_" .. loaded.footer .. "_"
+end
+
+-- ---------- Completing reminders (CalDAV write) ----------
+-- Percent-encodes a UID for use as a file name in the collection URL
+local function urlEncode(s)
+  return (s:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", string.byte(c)) end))
+end
+
+-- One request to the reminders server, or nil on a network error. A body is sent as UTF-8 bytes
+-- with an explicit Content-Length: SilverBullet's proxy streams request bodies (chunked transfer
+-- encoding), and servers that size the body from Content-Length, such as Radicale, read it as empty.
+local function caldavRequest(r, method, url, headers, body)
+  local h = { Authorization = Calendar.basicAuth(r.username or "", r.password or "") }
+  for k, v in pairs(headers or {}) do h[k] = v end
+  local bytes
+  if body then
+    bytes = encoding.utf8Encode(body)
+    h["Content-Length"] = tostring(bytes.length)
+  end
+  local ok, resp = pcall(net.proxyFetch, url, { method = method, headers = h, body = bytes })
+  if ok then return resp end
+  return nil
+end
+
+local function succeeded(resp) return resp ~= nil and resp.status >= 200 and resp.status < 300 end
+local function failure(resp) return resp and ("HTTP " .. tostring(resp.status)) or "network error" end
+
+-- Completes the reminder with this UID on the CalDAV server: a repeating one moves to its next
+-- due date (Calendar.nextDue), any other is marked completed. The write is conditional on the
+-- ETag just read (If-Match), so a change made meanwhile on another device is never overwritten.
+-- Refreshes the reminders cache afterwards. Returns ok, message; the message never contains the
+-- URL or credentials. Assumes each to-do is stored as <UID>.ics, as Tasks.org's sync does.
+function Calendar.completeReminder(uid)
+  local cfg = Calendar.config()
+  local r = cfg.reminders
+  if not (r and r.url) then return false, "reminders not configured" end
+  local url = (r.url:gsub("/*$", "/")) .. urlEncode(uid) .. ".ics"
+  local now = Calendar.formatWall(nowWall(cfg.timezone), true)
+
+  local got = caldavRequest(r, "GET", url)
+  if not succeeded(got) then return false, "could not read the reminder (" .. failure(got) .. ")" end
+  local etag = got.headers and got.headers.etag
+  if not etag then return false, "the server sent no ETag, so the reminder cannot be changed safely" end
+  local todos = Calendar.parseTodos(type(got.body) == "string" and got.body or "")
+  if #todos ~= 1 then return false, "unexpected reminder data" end
+  local todo = todos[1]
+  if not Calendar.isOpenTodo(todo) then
+    Calendar.refreshReminders(cfg, now)
+    return false, "already completed on another device"
+  end
+
+  local nextDt, reason
+  if todo.rrule then
+    nextDt, reason = Calendar.nextDue(todo)
+    if reason then return false, reason end
+  end
+  local t = os.time()
+  local stamp = Calendar.formatIcsDateTime({ day = math.floor(t / 86400), secs = t % 86400, utc = true })
+  local ok, newText = pcall(Calendar.completeTodoText, got.body, stamp, nextDt)
+  if not ok then return false, tostring(newText) end
+
+  local put = caldavRequest(r, "PUT", url,
+    { ["Content-Type"] = "text/calendar; charset=utf-8", ["If-Match"] = etag }, newText)
+  if put and put.status == 412 then
+    Calendar.refreshReminders(cfg, now)
+    return false, "changed on another device; the list is refreshed, try again"
+  end
+  if not succeeded(put) then return false, "could not save the reminder (" .. failure(put) .. ")" end
+  Calendar.refreshReminders(cfg, now)
+  return true, nextDt and ("next due " .. Calendar.formatDate(nextDt.day)) or "completed"
+end
+
+-- ---------- Reminders widget ----------
+local function doneButton(uid)
+  return dom.button {
+    class = "calendar-reminder-done",
+    title = "Mark done on the CalDAV server (a repeating reminder moves to its next date)",
+    onclick = function()
+      editor.flashNotification("Calendar: saving...")
+      local ok, message = Calendar.completeReminder(uid)
+      editor.flashNotification("Calendar: " .. message, ok and "info" or "error")
+    end,
+    "Done",
+  }
+end
+
+-- Row text goes in with dom.text, so nothing in a reminder title is read as markdown or Lua
+local function reminderItem(row)
+  return dom.li { dom.text(row.when .. " " .. row.summary), row.uid and doneButton(row.uid) or false }
+end
+
+-- The reminders list for a date as DOM, with a Done button on each reminder that can be completed
+function Calendar.remindersView(dateStr)
+  local cfg = Calendar.config()
+  local loaded, message = loadReminders(dateStr, cfg)
+  if not loaded then return message end
+  local rows = Calendar.reminderRows(loaded.result, cfg.timezone)
+  local items = {}
+  if #rows.overdue > 0 then
+    local overdue = {}
+    for _, row in ipairs(rows.overdue) do overdue[#overdue + 1] = reminderItem(row) end
+    items[#items + 1] = dom.li { "**Overdue**", dom.ul { overdue } }
+  end
+  for _, row in ipairs(rows.reminders) do items[#items + 1] = reminderItem(row) end
+  if #items == 0 then items[1] = dom.li { "No reminders" } end
+  local notes = loaded.result.notes
+  if loaded.stale then notes[#notes + 1] = loaded.stale end
+  for _, note in ipairs(notes) do items[#items + 1] = dom.li { dom.em { dom.text("Note: " .. note) } } end
+  return dom.div { class = "calendar-reminders", dom.ul { items }, dom.p { dom.em { dom.text(loaded.footer) } } }
+end
+
+-- Live reminders list for a date ("YYYY-MM-DD"), with Done buttons. Re-renders whenever the
+-- reminders cache is rewritten (Refresh or a completed reminder).
+function Calendar.remindersWidget(dateStr)
+  return widget.new {
+    content = function() return Calendar.remindersView(dateStr) end,
+    refreshOn = { Calendar.REMINDERS_CHANGED },
+  }
 end
 
 -- Replaces the body of the section under `heading` (up to the next # or ## heading).
@@ -951,9 +1234,12 @@ command.define {
   run = function()
     editor.flashNotification("Calendar: refreshing...")
     local summary = Calendar.refresh()
+    -- A journal keeps a snapshot of its day's Schedule and Reminders. Only today's journal is
+    -- rewritten: the caches no longer hold what an earlier day showed (events older than
+    -- KEEP_DAYS_BEFORE, reminders completed since), so rewriting it would erase its record.
     local date = editor.getCurrentPage():match("^Journal/(%d%d%d%d%-%d%d%-%d%d)$")
     local updated = 0
-    if date then
+    if date and date == Calendar.today() then
       local text = editor.getText()
       for _, section in ipairs({
         { Calendar.SCHEDULE_HEADING, Calendar.forDate },
@@ -966,6 +1252,8 @@ command.define {
         editor.setText(text)
         summary = summary .. "; updated " .. updated .. " section(s) on this page"
       end
+    elseif date then
+      summary = summary .. "; this journal is not today's, so its snapshot was kept"
     end
     -- setText re-renders the page; otherwise live widgets need a nudge to re-read the caches
     if updated == 0 then codeWidget.refreshAll() end
@@ -976,7 +1264,7 @@ command.define {
 
 ### Tests
 
-Tests for the functions above, run against sample ICS text. They use only pure functions (parsing, recurrence, formatting, and the text helpers `formatCache`, `parseCache` and `replaceSection`), so they never touch the network or write a page.
+Tests for the functions above, run against sample ICS text. They use only pure functions (parsing, recurrence, formatting, rolling reminders forward with `nextDue` and `completeTodoText`, and the text helpers `formatCache`, `parseCache` and `replaceSection`), so they never touch the network or write a page.
 
 Results render below every time this page loads. Each line is PASS or FAIL. A FAIL shows the expected and actual output, with lines joined by " / ".
 
@@ -1222,6 +1510,29 @@ local REMINDER_CASES = {
   { "nothing due", "2026-12-05", "2026-12-01", "- No reminders" },
 }
 
+-- A reminder resource as a CalDAV server serves it: CRLF lines, a folded client property and an
+-- alarm whose own properties must not be touched
+local REPEATING_RESOURCE = table.concat({
+  "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:+//IDN tasks.org//android", "BEGIN:VTODO",
+  "DTSTAMP:20261201T100000Z", "UID:2001", "CREATED:20261101T100000Z",
+  "LAST-MODIFIED:20261201T100000Z", "SUMMARY:Take statin pill",
+  "DTSTART;TZID=America/New_York:20261207T200001",
+  "DUE;TZID=America/New_York:20261207T210001", "RRULE:FREQ=DAILY", "SEQUENCE:4",
+  "X-CLIENT-NOTE:a long client property that was folded by the server so that it",
+  "  continues on this line",
+  "BEGIN:VALARM", "TRIGGER;RELATED=END:PT0S", "ACTION:DISPLAY", "DESCRIPTION:Default",
+  "DTSTAMP:20261101T100000Z", "END:VALARM",
+  "END:VTODO", "END:VCALENDAR", "",
+}, "\r\n")
+
+local ONE_OFF_RESOURCE = table.concat({
+  "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VTODO", "DTSTAMP:20261201T100000Z", "UID:2002",
+  "SUMMARY:Call plumber", "DUE;VALUE=DATE:20261203", "STATUS:NEEDS-ACTION",
+  "END:VTODO", "END:VCALENDAR", "",
+}, "\r\n")
+
+local STAMP = "20261207T150000Z"
+
 local function oneLine(s) return (s:gsub("\n", " / ")) end
 
 function Calendar.runTests()
@@ -1260,6 +1571,57 @@ function Calendar.runTests()
   local todoRaw = Calendar.parseTodos(TODOS, true)[2].raw
   check("reminder cache keeps DUE and DESCRIPTION", "true true",
     tostring(todoRaw:find("DUE;VALUE=DATE", 1, true) ~= nil) .. " " .. tostring(todoRaw:find("DESCRIPTION", 1, true) ~= nil))
+
+  -- Rolling repeating reminders forward, as Tasks.org does
+  local function nextDueOf(due, rrule)
+    local dt, reason = Calendar.nextDue({ due = Calendar.parseDateTime(due, { TZID = TZ }), rrule = rrule })
+    if not dt then return "nil" .. (reason and (" (" .. reason .. ")") or "") end
+    return Calendar.formatIcsDateTime(dt)
+  end
+  check("nextDue: daily keeps the time, weekdays skip the weekend, yearly all-day",
+    "20261208T210001 | 20261207T090001 | 20271205",
+    nextDueOf("20261207T210001", "FREQ=DAILY") .. " | "
+      .. nextDueOf("20261204T090001", "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR") .. " | "
+      .. nextDueOf("20261205", "FREQ=YEARLY"))
+  check("nextDue: ended series completes, COUNT is refused",
+    "nil | nil (repeat rule not supported: FREQ=DAILY;COUNT=5)",
+    nextDueOf("20261207T090001", "FREQ=DAILY;UNTIL=20261207T235959Z") .. " | "
+      .. nextDueOf("20261207T090001", "FREQ=DAILY;COUNT=5"))
+
+  -- Completing rewrites only the properties it must, keeping CRLF, folding and the alarm
+  local rolled = Calendar.completeTodoText(REPEATING_RESOURCE, STAMP,
+    Calendar.nextDue(Calendar.parseTodos(REPEATING_RESOURCE)[1]))
+  check("completeTodoText: repeat moves DUE and DTSTART, bumps SEQUENCE, keeps the rest",
+    oneLine((REPEATING_RESOURCE
+      :gsub("\r\n", "\n")
+      :gsub("\nDTSTAMP:20261201T100000Z", "\nDTSTAMP:" .. STAMP)
+      :gsub("LAST%-MODIFIED:20261201T100000Z", "LAST-MODIFIED:" .. STAMP)
+      :gsub("20261207T200001", "20261208T200001")
+      :gsub("20261207T210001", "20261208T210001")
+      :gsub("SEQUENCE:4", "SEQUENCE:5"))),
+    oneLine((rolled:gsub("\r\n", "\n"))) .. (rolled:find("\r\n", 1, true) and "" or " [lost CRLF]"))
+  local completed = Calendar.completeTodoText(ONE_OFF_RESOURCE, STAMP, nil)
+  check("completeTodoText: one-off is marked completed",
+    oneLine(table.concat({
+      "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VTODO", "DTSTAMP:" .. STAMP, "UID:2002",
+      "SUMMARY:Call plumber", "DUE;VALUE=DATE:20261203", "STATUS:COMPLETED",
+      "COMPLETED:" .. STAMP, "PERCENT-COMPLETE:100", "LAST-MODIFIED:" .. STAMP,
+      "END:VTODO", "END:VCALENDAR", "",
+    }, "\n")),
+    oneLine((completed:gsub("\r\n", "\n"))))
+
+  -- Done buttons go on overdue items and current instances only, not on later repeats
+  local function doneUids(date, today)
+    local rows = Calendar.reminderRows(Calendar.remindersForDay(todos, date, TZ, today), TZ)
+    local uids = {}
+    for _, group in ipairs({ rows.overdue, rows.reminders }) do
+      for _, row in ipairs(group) do uids[#uids + 1] = row.uid or "-" end
+    end
+    return table.concat(uids, " ")
+  end
+  check("reminderRows: Done on overdue and current instances, not on later repeats",
+    "1007 1008 1004 1001 1003 1002 | - -",
+    doneUids("2026-12-07", "2026-12-07") .. " | " .. doneUids("2026-12-08", "2026-12-07"))
 
   -- Cache page round trip: backticks in a title and an empty feed survive
   local ics = "BEGIN:VEVENT\nSUMMARY:use ```code``` here\nEND:VEVENT\n"
