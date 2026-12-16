@@ -5,10 +5,12 @@
 quickLinks = quickLinks or {}
 quickLinks.links = {
   "[[Home]]",
+  "[[Today]]",
   "[[Inbox]]",
   "[[Bugzilla]]",
   "[[Github]]",
   "[[All Tasks]]",
+  "[[Routines]]",
   "[[Resources/Productivity/Daily Work Routine|Daily Startup and Shutdown]]"
 }
 
