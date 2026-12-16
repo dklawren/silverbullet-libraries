@@ -3,6 +3,9 @@ name: "Library/Dklawren/Reminders"
 tags: meta/library
 files:
   - RemindersNotify.js
+share.uri: "github:dklawren/silverbullet-libraries/Reminders.md"
+share.hash: bb363445
+share.mode: pull
 ---
 # Task Reminders
 
@@ -33,13 +36,13 @@ Fires browser notifications for tasks that are due today, and optionally sends p
 
 ## Task Syntax
 
-Add a `[due:: YYYY-MM-DD]` attribute to any task. An optional `[remindAt:: HH:MM]` attribute overrides the default reminder time for that specific task.
+Add a `[due:: YYYY-MM-DD]` attribute to any task. An optional `[dueAtTime:: HH:MM]` attribute overrides the default reminder time for that specific task.
 
 | Task | Notification fires at |
 |------|-----------------------|
 | `- [ ] Buy milk [due:: 2026-04-15]` | 09:00 on Apr 15 *(default time)* |
-| `- [ ] Call dentist [due:: 2026-04-15] [remindAt:: 14:30]` | 14:30 on Apr 15 |
-| `- [ ] Standup [due:: 2026-04-15] [remindAt:: 09:00]` | 08:45 on Apr 15 *(if `minutesBefore = 15`)* |
+| `- [ ] Call dentist [due:: 2026-04-15] [dueAtTime:: 14:30]` | 14:30 on Apr 15 |
+| `- [ ] Standup [due:: 2026-04-15] [dueAtTime:: 09:00]` | 08:45 on Apr 15 *(if `minutesBefore = 15`)* |
 
 ---
 
@@ -49,7 +52,7 @@ Edit the `config.set("reminders", { ... })` block below. All fields are optional
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `defaultTime` | `"HH:MM"` | `"09:00"` | Reminder time for tasks without a `[remindAt::]` attribute |
+| `defaultTime` | `"HH:MM"` | `"09:00"` | Reminder time for tasks without a `[dueAtTime::]` attribute |
 | `minutesBefore` | number | `0` | Fire the reminder this many minutes *before* the target time |
 | `ntfy.topic` | string | `""` | Your ntfy.sh topic name — leave empty to disable push |
 | `ntfy.token` | string | `nil` | Bearer token for private/protected topics |
@@ -96,7 +99,7 @@ Edit the block below to customise reminder behaviour.
 
 ```lua
 config.set("reminders", {
-  -- Default time to fire when a task has no [remindAt:: HH:MM] attribute.
+  -- Default time to fire when a task has no [dueAtTime:: HH:MM] attribute.
   defaultTime = "09:00",
 
   -- Fire the reminder this many minutes BEFORE the target time.
@@ -124,7 +127,7 @@ browsers require a user gesture. If permission was denied or not yet granted, ru
 ```space-lua
 -- =====================================================================
 -- Task Reminder Notifications
--- Monitors tasks with [due:: YYYY-MM-DD] and optional [remindAt:: HH:MM]
+-- Monitors tasks with [due:: YYYY-MM-DD] and optional [dueAtTime:: HH:MM]
 --
 -- Reads config from config.get("reminders"):
 --   defaultTime   (string "HH:MM") – fallback time, default "09:00"
@@ -140,7 +143,7 @@ browsers require a user gesture. If permission was denied or not yet granted, ru
 local _remindersSent = {}
 
 -- Notification helpers loaded from companion JS module.
-local _notify = js.import("/.fs/Library/Dklawren/RemindersNotify.js")
+local _notify = js.import((system.getURLPrefix() or "/") .. ".fs/Library/Dklawren/RemindersNotify.js")
 
 -- Parse "HH:MM" string into (hour, minute) numbers.
 -- Returns nil, nil if the format is invalid.
@@ -205,8 +208,8 @@ local function checkReminders()
 
     if due ~= today then goto continue end
 
-    -- Determine target time: use remindAt if present, otherwise config default.
-    local targetH, targetM = parseTime(task.remindAt)
+    -- Determine target time: use dueAtTime if present, otherwise config default.
+    local targetH, targetM = parseTime(task.dueAtTime)
     if not targetH then targetH, targetM = cfg.defaultH, cfg.defaultM end
 
     -- Apply minutesBefore offset (with midnight wrap-around).
@@ -309,10 +312,10 @@ slashCommand.define {
 }
 
 slashCommand.define {
-  name = "remindAt",
+  name = "dueAtTime",
   description = "Insert hour and minutes to remind about the task",
   run = function()
-    editor.insertAtCursor("[remindAt:: \"|^|\"]", false, true)
+    editor.insertAtCursor("[dueAtTime:: \"|^|\"]", false, true)
   end
 }
 ```
