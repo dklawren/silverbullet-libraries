@@ -1,6 +1,9 @@
 ---
 name: "Library/Dklawren/Github"
 tags: meta/library
+share.uri: "github:dklawren/silverbullet-libraries/Github.md"
+share.hash: a720fd9f
+share.mode: pull
 ---
 
 # GitHub Pull Requests
@@ -53,7 +56,7 @@ Pass an options table to `Github.getPRs(opts)` or `Github.getPRsWidget(opts)` to
 Edit the block below to configure the library.
 
 ```lua
-config.set("github", {
+config.set("github_pull_requests", {
   -- Required: your GitHub username
   username = "your-github-username",
 
@@ -100,7 +103,7 @@ end
 
 -- Make an authenticated GET request to the GitHub REST API.
 function Github.apiCall(path)
-  local cfg = config.get("github") or {}
+  local cfg = config.get("github_pull_requests") or {}
   local headers = {
     ["Accept"]               = "application/vnd.github+json",
     ["X-GitHub-Api-Version"] = "2022-11-28",
@@ -172,14 +175,14 @@ end
 --   username string    override config username for this call
 function Github.getPRs(opts)
   opts = opts or {}
-  local cfg      = config.get("github") or {}
+  local cfg      = config.get("github_pull_requests") or {}
   local username = opts.username or cfg.username or ""
   local repos    = opts.repos    or cfg.repos    or {}
   local role     = opts.role     or "review-requested"
   local state    = opts.state    or "open"
 
   if username == "" then
-    error("Github: username not configured — set username in config.set('github', {...})")
+    error("Github: username not configured — set username in config.set('github_pull_requests', {...})")
   end
 
   local stateQ = state == "merged" and "is:merged" or ("is:" .. state)
@@ -227,8 +230,14 @@ function Github.getPRsDom(opts)
 
   local rows = {}
   for _, pr in ipairs(prs) do
+    local short_title = pr.title or ""
+    if #short_title > 80 then
+      short_title = string.sub(short_title, 1, 80) .. "..."
+    end
+
     table.insert(rows, dom.tr {
-      dom.td { "[**" .. pr.repo .. "#" .. tostring(pr.number) .. "**](" .. (pr.html_url or "#") .. ") " .. (pr.title or "") },
+      dom.td { "[**" .. pr.repo .. "#" .. tostring(pr.number) .. "**](" .. (pr.html_url or "#") .. ")" },
+      dom.td { title = pr.title or "", short_title },
       dom.td { "`" .. (pr.state or "open") .. "`" .. pr.draftLabel },
       dom.td { "@" .. pr.author },
       dom.td { pr.labelStr },
@@ -240,11 +249,12 @@ function Github.getPRsDom(opts)
     class = "github-prs-widget",
     dom.thead {
       dom.tr {
-        dom.td { "**PR**" },
-        dom.td { "**State**" },
-        dom.td { "**Author**" },
-        dom.td { "**Labels**" },
-        dom.td { "**Age**" },
+        dom.td { "PR" },
+        dom.td { "Title" },
+        dom.td { "State" },
+        dom.td { "Author" },
+        dom.td { "Labels" },
+        dom.td { "Age" },
       }
     },
     dom.tbody(rows),
