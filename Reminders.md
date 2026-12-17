@@ -184,13 +184,30 @@ local function sendNtfy(title, body, ntfyCfg)
   end)
 end
 
+-- Day and minute-of-day of the previous check, so minutes skipped while
+-- timers were throttled (hidden window, sleep) are still covered.
+local _lastCheck = nil
+
 -- Query all incomplete tasks due today and fire notifications
--- for those whose fire time (target − minutesBefore) matches the current HH:MM.
+-- for those whose fire time (target − minutesBefore) falls after the
+-- previous check and at or before the current minute.
 local function checkReminders()
   local cfg   = getReminderConfig()
   local today = os.date("%Y-%m-%d")
   local nowH  = tonumber(os.date("%H"))
   local nowM  = tonumber(os.date("%M"))
+  local nowMins = nowH * 60 + nowM
+
+  -- Exclusive lower bound of the window to check.
+  local fromMins
+  if not _lastCheck then
+    fromMins = nowMins - 1        -- first check after load: current minute only, no replay
+  elseif _lastCheck.day ~= today then
+    fromMins = -1                 -- day rolled over: cover everything since midnight
+  else
+    fromMins = _lastCheck.min
+  end
+  _lastCheck = { day = today, min = nowMins }
 
   local tasks = query[[
     from index.tag "task"
@@ -217,7 +234,7 @@ local function checkReminders()
     local fireH    = math.floor(fireMins / 60)
     local fireM    = fireMins % 60
 
-    if nowH ~= fireH or nowM ~= fireM then goto continue end
+    if fireMins <= fromMins or fireMins > nowMins then goto continue end
 
     -- Dedup: skip if we already fired this notification in the current session.
     local fireKey = string.format("%02d:%02d", fireH, fireM)
