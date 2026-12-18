@@ -61,3 +61,8 @@ name: "Calendar for Silverbullet"
 uri: github:dklawren/silverbullet-libraries/Calendar.md
 website: https://github.com/dklawren/silverbullet-libraries/blob/main/Calendar.md
 description: "Show events from private ICS calendar feeds (such as Google Calendar) on journal pages."
+---
+name: "Recurring Tasks for Silverbullet"
+uri: github:dklawren/silverbullet-libraries/RecurringTasks.md
+website: https://github.com/dklawren/silverbullet-libraries/blob/main/RecurringTasks.md
+description: "Repeating tasks in Task Forge format that renew on completion, with widgets, slash commands, and attribute autocomplete."
