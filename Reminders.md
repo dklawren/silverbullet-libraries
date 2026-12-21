@@ -57,6 +57,7 @@ Edit the `config.set("reminders", { ... })` block below. All fields are optional
 | `ntfy.topic` | string | `""` | Your ntfy.sh topic name — leave empty to disable push |
 | `ntfy.token` | string | `nil` | Bearer token for private/protected topics |
 | `ntfy.serverUrl` | string | `"https://ntfy.sh"` | Override for self-hosted ntfy instances |
+| `dueAtTimeTag` | string | `nil` | Tag to add to open tasks that have a `[dueAtTime::]` attribute, e.g. `"remind-at-due"` for Task Forge. Off when unset |
 
 ---
 
@@ -90,6 +91,13 @@ Set `ntfy.serverUrl` to your server's base URL, e.g. `"https://ntfy.example.com"
 |---------|-------------|
 | `/requestNotificationPermission` | Opens the browser permission prompt |
 | `/testReminder` | Fires a test notification (browser + ntfy if configured) |
+| `/dueAtTime` | Inserts `[dueAtTime:: ]`, and the `dueAtTimeTag` tag if configured |
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `Reminders: Tag Timed Tasks` | Adds the `dueAtTimeTag` tag to every open task with a `[dueAtTime::]` attribute that lacks it (skips `Library/`) |
 
 ---
 
@@ -113,6 +121,11 @@ config.set("reminders", {
     token     = nil,                 -- optional: Bearer token for private topics
     serverUrl = "https://ntfy.sh",   -- optional: override for self-hosted ntfy
   },
+
+  -- Tag added to open tasks with a [dueAtTime:: HH:MM] attribute (optional).
+  -- Task Forge on Android only reminds at the due time for tasks tagged
+  -- #remind-at-due. Leave nil to disable.
+  dueAtTimeTag = nil,
 })
 ```
 
@@ -135,6 +148,7 @@ browsers require a user gesture. If permission was denied or not yet granted, ru
 --   ntfy.topic    (string)         – ntfy.sh topic; leave empty to disable
 --   ntfy.token    (string|nil)     – Bearer token for private topics
 --   ntfy.serverUrl (string)        – ntfy server base URL
+--   dueAtTimeTag  (string|nil)     – tag for tasks with dueAtTime; nil to disable
 -- =====================================================================
 
 -- In-session deduplication table.
@@ -166,7 +180,18 @@ local function getReminderConfig()
     defaultM      = defaultM,
     minutesBefore = tonumber(cfg.minutesBefore) or 0,
     ntfy          = cfg.ntfy or {},
+    -- Accept the tag with or without its leading "#".
+    dueAtTimeTag  = cfg.dueAtTimeTag and string.gsub(tostring(cfg.dueAtTimeTag), "^#", "") or nil,
   }
+end
+
+-- Return the line with " #tag" appended when it is an open task with a
+-- [dueAtTime::] attribute and no such tag yet, otherwise nil (unchanged).
+local function tagTimedTaskLine(line, tag)
+  if not string.match(line, "^%s*[-*] %[ %] ") then return nil end
+  if not string.find(line, "[dueAtTime::", 1, true) then return nil end
+  if string.find(line .. " ", "#" .. tag .. " ", 1, true) then return nil end
+  return line .. " #" .. tag
 end
 
 -- Send a push notification via ntfy.sh (best-effort; errors are swallowed).
@@ -333,6 +358,50 @@ slashCommand.define {
   description = "Insert hour and minutes to remind about the task",
   run = function()
     editor.insertAtCursor("[dueAtTime:: \"|^|\"]", false, true)
+    local tag = getReminderConfig().dueAtTimeTag
+    if not tag then return end
+    local line = editor.getCurrentLine()
+    if tagTimedTaskLine(line.text, tag) then
+      -- Appended after the cursor, so the cursor stays inside the quotes.
+      editor.insertAtPos(" #" .. tag, line.to)
+    end
+  end
+}
+
+command.define {
+  name = "Reminders: Tag Timed Tasks",
+  run = function()
+    local tag = getReminderConfig().dueAtTimeTag
+    if not tag then
+      editor.flashNotification("Set reminders.dueAtTimeTag in your config first", "error")
+      return
+    end
+    local pages = {}
+    for _, name in ipairs(query[[
+      from t = index.tag "task"
+      where not t.done and t.dueAtTime
+      select t.page
+    ]]) do
+      -- Library pages are synced from elsewhere and would be overwritten.
+      if not string.startsWith(name, "Library/") then pages[name] = true end
+    end
+    local current = editor.getCurrentPage()
+    local total, changedCurrent = 0, false
+    for name in pairs(pages) do
+      local n = 0
+      local text = string.gsub(space.readPage(name), "[^\n]+", function(l)
+        local r = tagTimedTaskLine(l, tag)
+        if r then n = n + 1 end
+        return r
+      end)
+      if n > 0 then
+        space.writePage(name, text)
+        total = total + n
+        if name == current then changedCurrent = true end
+      end
+    end
+    if changedCurrent then editor.reloadPage() end
+    editor.flashNotification("Tagged " .. total .. " task(s) with #" .. tag)
   end
 }
 ```
