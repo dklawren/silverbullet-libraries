@@ -31,7 +31,7 @@ Supported `repeat` values:
 - `yearly` / `every year`
 - `every N days`
 
-On renewal the next `due` is calculated from the old `due` (not from today), and `start` moves to the old `due`. The `[id:: ...]` attribute is removed from the new copy so Task Forge assigns a fresh one.
+On renewal the next `due` is counted from the old `due`, skipping dates that are not after today, so an overdue task is renewed once. `start` moves to the old `due`. The `[id:: ...]` attribute is removed from the new copy so Task Forge assigns a fresh one.
 
 ---
 
@@ -53,6 +53,24 @@ Both accept an optional task list from your own query. `isRecurringTaskDue(t)` c
 
 ```lua
 ${widgets.recurringTasksDue(query[[from t = index.tag "task" where t["repeat"] and not t.done and isRecurringTaskDue(t) order by t.page]])}
+```
+
+## Row template
+
+`templates.taskItemTagsDue(t)` works for any task list, recurring or not. It shows the checkbox, link, name, tags, `due`, `dueAtTime` and `repeat`, plus a Done button on recurring tasks.
+
+```lua
+${query[[from t = index.tag "task" where not t.done and t.due order by t.due select templates.taskItemTagsDue(t)]]}
+```
+
+### Done button
+
+Silverbullet does not send a usable `task:stateChange` event when a task is ticked from a query on another page ([#788](https://github.com/silverbulletmd/silverbullet/issues/788)), so the task is not renewed. `recurringTaskDoneButton(t)` returns a Done button for an open task with `[repeat:: ...]`, and an empty string for any other task. It completes and renews the task on its own page without leaving the current one. `templates.taskItemTagsDue` includes it. To use it in your own row template:
+
+```lua
+templates.myTask = template.new([==[
+* [${state}] [[${ref}]] ${name} ${recurringTaskDoneButton(_)}
+]==])
 ```
 
 ---
@@ -219,11 +237,73 @@ function isRecurringTaskDue(task)
   return false  -- unknown frequency
 end
 
+-- ---- Renewal ----
+
+-- First due date after today, stepping from the old due date to keep its rhythm
+local function nextDueAfter(freq, oldDueDate, today)
+  local due = nextDueDate(freq, oldDueDate)
+  while due <= today do
+    local following = nextDueDate(freq, due)
+    if following <= due then break end  -- unknown frequency: never advances
+    due = following
+  end
+  return due
+end
+
+-- Given the line of a just-checked task, returns the stamped line plus its fresh unchecked copy.
+-- Returns nil when there is nothing to renew. Global so the tests below can reach it.
+function renewRecurringTaskLine(line, today, time)
+  local repeatVal = line:match("%[repeat::%s*([^%]]+)%]")
+  if not repeatVal then return nil end
+
+  -- Guard: make sure this line actually has a checked box
+  if not line:match("%[x%]") then return nil end
+
+  -- Guard: already stamped (already renewed). [completion::] matches Task Forge; [completed::] is the older form
+  if line:match("%[completed::") or line:match("%[completion::") then return nil end
+
+  -- Extract old DueDate to anchor the next occurrence
+  local oldDueDate = line:match("%[due::%s*([^%]]+)%]")
+  if oldDueDate then
+    oldDueDate = oldDueDate:gsub("%s+$", "")
+  end
+
+  -- New StartDate = old DueDate (or today if none)
+  local newStartDate = oldDueDate or today
+
+  -- Build completed line: date in Task Forge's [completion::] format, plus the time (Task Forge writes none)
+  local completedLine = line:gsub("%s+$", "") .. " [completion:: " .. today .. "] [completedAt:: " .. time .. "]"
+
+  -- Build new unchecked copy
+  local newLine = line:gsub("%[x%]", "[ ]", 1)
+
+  -- Update StartDate to newStartDate (anchored to old DueDate)
+  if newLine:match("%[start::") then
+    newLine = newLine:gsub("%[start::%s*[^%]]*%]", "[start:: " .. newStartDate .. "]")
+  end
+
+  local repeatFreq = string.lower(tostring(repeatVal)):gsub("%s+$", "")
+  local nextDue = nextDueAfter(repeatFreq, oldDueDate, today)
+  if newLine:match("%[due::") then
+    newLine = newLine:gsub("%[due::%s*[^%]]*%]", "[due:: " .. nextDue .. "]")
+  else
+    newLine = newLine:gsub("%[repeat::", "[due:: " .. nextDue .. "] [repeat::")
+  end
+
+  -- Remove a leftover completion time from the new copy
+  newLine = newLine:gsub("%s*%[completedAt::[^%]]*%]", "")
+  -- Drop the id so Task Forge gives the new copy its own (ids must be unique)
+  newLine = newLine:gsub("%s*%[id::[^%]]*%]", "")
+
+  return completedLine .. "\n" .. newLine
+end
+
 -- ---- Auto-Renew on Completion ----
 
 event.listen { name = "task:stateChange", run = function(event)
   local data = event.data or event
-  if not data then return end
+  -- Ticks made from another page carry no position; recurringTaskDoneButton covers those
+  if not data or not data.from then return end
 
   -- Only handle task completion
   if data.newState ~= "x" then return end
@@ -254,63 +334,98 @@ event.listen { name = "task:stateChange", run = function(event)
     end
   end
 
-  local line = text:sub(ls, le)
-
-  -- Only process tasks with [repeat:: ...]
-  local repeatVal = line:match("%[repeat::%s*([^%]]+)%]")
-  if not repeatVal then return end
-
-  -- Guard: make sure this line actually has a checked box
-  if not line:match("%[x%]") then return end
-
-  -- Guard: already stamped (already renewed). [completion::] matches Task Forge; [completed::] is the older form
-  if line:match("%[completed::") or line:match("%[completion::") then return end
-
-  local today = os.date("%Y-%m-%d")
-
-  -- Extract old DueDate to anchor the next occurrence
-  local oldDueDate = line:match("%[due::%s*([^%]]+)%]")
-  if oldDueDate then
-    oldDueDate = oldDueDate:gsub("%s+$", "")
-  end
-
-  -- New StartDate = old DueDate (or today if none)
-  local newStartDate = oldDueDate or today
-
-  -- Build completed line: date in Task Forge's [completion::] format, plus the time (Task Forge writes none)
-  local completedLine = line:gsub("%s+$", "") .. " [completion:: " .. today .. "] [completedAt:: " .. os.date("%H:%M") .. "]"
-
-  -- Build new unchecked copy
-  local newLine = line:gsub("%[x%]", "[ ]", 1)
-
-  -- Update StartDate to newStartDate (anchored to old DueDate)
-  if newLine:match("%[start::") then
-    newLine = newLine:gsub("%[start::%s*[^%]]*%]", "[start:: " .. newStartDate .. "]")
-  end
-
-  -- Calculate next DueDate from the old DueDate (not from today)
-  local repeatFreq = string.lower(tostring(repeatVal)):gsub("%s+$", "")
-  local nextDue = nextDueDate(repeatFreq, oldDueDate)
-  if newLine:match("%[due::") then
-    newLine = newLine:gsub("%[due::%s*[^%]]*%]", "[due:: " .. nextDue .. "]")
-  else
-    newLine = newLine:gsub("%[repeat::", "[due:: " .. nextDue .. "] [repeat::")
-  end
-
-  -- Remove completion stamps from the new copy
-  newLine = newLine:gsub("%s*%[completed::[^%]]*%]", "")
-  newLine = newLine:gsub("%s*%[completion::[^%]]*%]", "")
-  newLine = newLine:gsub("%s*%[completedAt::[^%]]*%]", "")
-  -- Drop the id so Task Forge gives the new copy its own (ids must be unique)
-  newLine = newLine:gsub("%s*%[id::[^%]]*%]", "")
+  local renewed = renewRecurringTaskLine(text:sub(ls, le), os.date("%Y-%m-%d"), os.date("%H:%M"))
+  if not renewed then return end
 
   -- Replace original line and insert new copy below it
   -- ls is 1-based line start; 0-based = ls - 1
   -- le is 1-based line end (inclusive); 0-based exclusive = le
-  editor.replaceRange(ls - 1, le, completedLine .. "\n" .. newLine)
+  editor.replaceRange(ls - 1, le, renewed)
 
   editor.flashNotification("Recurring task renewed")
 end }
+
+-- ---- Done Button ----
+
+-- Finds the open task with this text. Matches on text, not position: the index lags behind edits,
+-- and identical open tasks are interchangeable. Returns its line and 1-based start, or nil.
+local function findOpenTask(pageText, taskText)
+  local start = 1
+  for line in (pageText .. "\n"):gmatch("([^\n]*)\n") do
+    if line:match("^%s*%S+%s+%[ %]%s+(.-)%s*$") == taskText then return line, start end
+    start = start + #line + 1
+  end
+  return nil
+end
+
+-- Completes and renews a task from the index on its own page, without navigating there.
+-- Returns ok, message.
+function completeRecurringTask(task)
+  local onCurrentPage = task.page == editor.getCurrentPage()
+  local text = onCurrentPage and editor.getText() or space.readPage(task.page)
+
+  local line, start = findOpenTask(text, task.text)
+  if not line then return false, "Task not found on " .. task.page .. "; it may have changed" end
+
+  local checked = line:gsub("%[ %]", "[x]", 1)
+  local renewed = renewRecurringTaskLine(checked, os.date("%Y-%m-%d"), os.date("%H:%M"))
+  if not renewed then
+    return false, "Not renewed: the open task on " .. task.page .. " already has a completion date; remove it first"
+  end
+
+  if onCurrentPage then
+    -- The editor may hold unsaved changes, so edit its buffer instead of the file
+    editor.replaceRange(start - 1, start - 1 + #line, renewed)
+  else
+    space.writePage(task.page, text:sub(1, start - 1) .. renewed .. text:sub(start + #line))
+  end
+  return true, "Recurring task renewed"
+end
+
+-- Clicks are completed one at a time: two at once would both read the page before either wrote it,
+-- and the second write would undo the first.
+local pending = {}
+local completing = false
+
+local function queueCompletion(task)
+  table.insert(pending, task)
+  if completing then return end
+  completing = true
+  while #pending > 0 do
+    local ran, ok, message = pcall(completeRecurringTask, table.remove(pending, 1))
+    if not ran then ok, message = false, "Could not complete the task: " .. tostring(ok) end
+    editor.flashNotification(message, ok and "info" or "error")
+  end
+  completing = false
+end
+
+function recurringTaskDoneButton(task)
+  if task.done or not task["repeat"] then return "" end
+  return widgets.button("Done", function() queueCompletion(task) end, { title = "Complete this task on its own page and add the next one" })
+end
+
+-- ---- Row Template ----
+
+-- Global because template expressions cannot see this block's locals
+function itagsToString(itags)
+  local formatted = {}
+  for _, tag in ipairs(itags) do
+    if tag ~= "task" then
+      table.insert(formatted, "#" .. tag)
+    end
+  end
+  return table.concat(formatted, " ")
+end
+
+function taskAttribute(key, value)
+  if not value then return "" end
+  return "[" .. key .. ":: " .. value .. "]"
+end
+
+-- repeat is a reserved word in Lua, so it is read as _["repeat"]
+templates.taskItemTagsDue = template.new([==[
+* [${state}] [[${string.find(ref, "[@#]") and ref or "$" .. ref}]] ${name} ${itagsToString(itags)} ${taskAttribute("due", due)} ${taskAttribute("dueAtTime", dueAtTime)} ${taskAttribute("repeat", _["repeat"])} ${recurringTaskDoneButton(_)}
+]==])
 
 -- ---- Widgets ----
 
@@ -507,4 +622,39 @@ event.listen {
     return { from = pos - string.len(keyPartial), options = opts }
   end
 }
+```
+
+### Tests
+
+Checks for the renewal rules. They only use text, so they never change a page. Each line is PASS or FAIL.
+
+${recurringTaskTests()}
+
+```space-lua
+function recurringTaskTests()
+  -- today is Monday 2026-12-28
+  local cases = {
+    { "on time", "[repeat:: every day] [due:: 2026-12-28]", "[repeat:: every day] [due:: 2026-12-29]" },
+    { "overdue skips to after today", "[repeat:: every day] [due:: 2026-12-24]", "[repeat:: every day] [due:: 2026-12-29]" },
+    { "overdue keeps its weekday", "[repeat:: every week] [due:: 2026-12-18]", "[repeat:: every week] [due:: 2027-01-01]" },
+    { "weekdays skip the weekend", "[repeat:: every weekday] [due:: 2027-01-01]", "[repeat:: every weekday] [due:: 2027-01-04]" },
+    { "done early", "[repeat:: every week] [due:: 2027-01-05]", "[repeat:: every week] [due:: 2027-01-12]" },
+    { "id dropped, start moved", "[repeat:: monthly] [start:: 2026-11-28] [due:: 2026-12-28] [id:: a1]", "[repeat:: monthly] [start:: 2026-12-28] [due:: 2027-01-28]" },
+    { "unknown frequency ends", "[repeat:: sometimes] [due:: 2020-01-01]", "[repeat:: sometimes] [due:: " .. os.date("%Y-%m-%d") .. "]" },
+    { "already stamped", "[repeat:: every day] [due:: 2026-12-28] [completion:: 2026-12-28]", nil },
+    { "not recurring", "[due:: 2026-12-28]", nil },
+  }
+  local out = {}
+  for _, c in ipairs(cases) do
+    local line = "- [x] Task " .. c[2]
+    local expected = c[3] and (line .. " [completion:: 2026-12-28] [completedAt:: 09:00]\n- [ ] Task " .. c[3])
+    local actual = renewRecurringTaskLine(line, "2026-12-28", "09:00")
+    if actual == expected then
+      table.insert(out, "* PASS " .. c[1])
+    else
+      table.insert(out, "* FAIL " .. c[1] .. ": `" .. tostring(actual):gsub("\n", " / ") .. "`")
+    end
+  end
+  return table.concat(out, "\n")
+end
 ```

@@ -19,7 +19,6 @@ files:
   - Templates/Personal Project.md
   - Templates/Project.md
   - Templates/Reference.md
-  - Templates/Tasks.md
   - Templates/Weekly.md
   - Templates/Weekly Review.md
   - Templates/Work Project.md
@@ -43,7 +42,7 @@ My own SilverBullet styles, commands, widgets, and templates, packaged as one li
 
 ## Templates
 
-Page templates under `Library/Dklawren/Personal/Templates/`: Area, Blog Post, Daily, Journal, Meeting, Personal Project, Project, Reference, Tasks, Weekly, Weekly Review, Work Project.
+Page templates under `Library/Dklawren/Personal/Templates/`: Area, Blog Post, Daily, Journal, Meeting, Personal Project, Project, Reference, Weekly, Weekly Review, Work Project.
 
 To use the journal template, set this in `CONFIG.md`:
 

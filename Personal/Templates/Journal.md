@@ -1,13 +1,6 @@
 ---
 tags: meta/template
-frontmatter: |
-  tags: ${config.get("journal.tag")}
-  type: journal
-  date: ${date.today()}
-  energy_level: 
-  took_meds: false
-  sleep_hrs: 
-  sleep_quality: 
+frontmatter: "tags: ${config.get(\"journal.tag\")}\ntype: journal\ndate: ${date.today()}"
 ---
 # ${date.today()}
 
@@ -18,13 +11,13 @@ frontmatter: |
 ${Calendar.forDate(date.today())}
 
 ## Reminders
-${Calendar.remindersForDate(date.today())}
+${"$"}{query[[from t = index.tag "task" where not t.done and t.page == "Routines" and ((t.due and t.due <= os.date('%Y-%m-%d')) or (t.scheduled and t.scheduled <= os.date('%Y-%m-%d'))) order by t.due asc select templates.taskItemTagsDue(t)]]}
 
 ## Notes
 -
 
 ## Due/Scheduled Tasks
-${"$"}{OpenTodo.getTasksWidget({ due = "today" })}
+${"$"}{query[[from t = index.tag "task" where not t.done and not t.page:startsWith("Archive/") and t.page != "Routines" and ((t.due and t.due <= os.date('%Y-%m-%d')) or (t.scheduled and t.scheduled <= os.date('%Y-%m-%d'))) order by t.due asc select templates.taskItemTagsDue(t)]]}
 
 ## New Tasks
 -
